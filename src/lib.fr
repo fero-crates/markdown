@@ -750,7 +750,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
 
     // --- Inlines -------------------------------------------------------------
 
-    pub fn inlines(&mut self, s: &str) -> String {
+    fn inlines(&mut self, s: &str) -> String {
         let b = s.as_bytes();
         let mut out = String::with_capacity(s.len() + 16);
         let mut i = 0;
@@ -1120,7 +1120,7 @@ fn matching_paren(b: &[u8], open: usize) -> Option<usize> {
 
 // Whether s looks like a path an intra-doc link names (Name, a::B,
 // Self::new, Vec::<T>::new, fn@name), not a URL.
-pub fn is_doc_path(s: &str) -> bool {
+fn is_doc_path(s: &str) -> bool {
     // (path#fragment: a part of the page.)
     let s = match s.find('#') {
         Some(k) if k > 0 && !s[k + 1..].contains(' ') => &s[..k],
