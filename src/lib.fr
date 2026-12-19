@@ -1,7 +1,6 @@
-//! Markdown to HTML for documentation (as rustdoc's pulldown-cmark with
-//! tables and strikethrough): CommonMark's blocks and inlines that
-//! documentation uses, intra-doc links, fero code highlighted. Raw HTML is
-//! shown as text.
+//! Markdown to HTML for documentation (CommonMark blocks and inlines,
+//! tables, strikethrough, intra-doc links, and Fero syntax highlighting).
+//! Raw HTML is shown as text.
 
 use std::collections::HashMap;
 
