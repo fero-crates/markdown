@@ -10,7 +10,18 @@ Add `markdown` to your `fero.toml`:
 
 ```toml
 [dependencies]
-markdown = "0.1.0"
+markdown = "0.2"
+```
+
+```fero
+use markdown::Opts;
+
+let html = markdown::to_html("# Hello\n\n```toml\nname = \"demo\"\n```\n");
+
+let custom = Opts::new()
+    .heading_shift(1)
+    .link(|path| Some(format!("/docs/{}.html", path)))
+    .to_html("See [`Widget`].");
 ```
 
 ## Documentation

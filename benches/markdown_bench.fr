@@ -1,6 +1,6 @@
 use std::bench::{Bencher, black_box};
 
-use markdown::{Opts, code_blocks, summary, to_html};
+use markdown::{Opts, code_blocks, to_html};
 
 fn small_doc() -> &'static str {
     r#"# Fero Benchmark Guide
@@ -60,14 +60,9 @@ pub fn checksum(bytes: &[u8]) -> u32 {
 #[bench]
 fn bench_to_html_small(b: &mut Bencher) {
     let src = small_doc();
-    let link = |_s: &str| -> Option<String> { None };
-    let opts = Opts {
-        link: &link,
-        shift: 0,
-    };
     b.set_bytes(src.len() as u64);
     b.iter(|| {
-        let html = to_html(black_box(src), &opts);
+        let html = to_html(black_box(src));
         black_box(html.len())
     });
 }
@@ -75,20 +70,16 @@ fn bench_to_html_small(b: &mut Bencher) {
 #[bench]
 fn bench_to_html_medium(b: &mut Bencher) {
     let src = medium_doc(20);
-    let link = |s: &str| -> Option<String> {
+    let opts = Opts::new().heading_shift(1).link(|s: &str| {
         if s == "Bencher::iter" {
             Some("struct.Bencher.html#method.iter".to_string())
         } else {
             None
         }
-    };
-    let opts = Opts {
-        link: &link,
-        shift: 1,
-    };
+    });
     b.set_bytes(src.len() as u64);
     b.iter(|| {
-        let html = to_html(black_box(src.as_str()), &opts);
+        let html = opts.to_html(black_box(src.as_str()));
         black_box(html.len())
     });
 }
@@ -106,14 +97,10 @@ fn bench_code_blocks_medium(b: &mut Bencher) {
 #[bench]
 fn bench_summary_medium(b: &mut Bencher) {
     let src = medium_doc(20);
-    let link = |_s: &str| -> Option<String> { None };
-    let opts = Opts {
-        link: &link,
-        shift: 0,
-    };
+    let opts = Opts::new();
     b.set_bytes(src.len() as u64);
     b.iter(|| {
-        let line = summary(black_box(src.as_str()), &opts);
+        let line = opts.summary(black_box(src.as_str()));
         black_box(line.len())
     });
 }
