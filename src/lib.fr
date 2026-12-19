@@ -138,11 +138,6 @@ fn escape(s: &str) -> String {
     out
 }
 
-/// Renders Markdown `src` to HTML with default options.
-pub fn to_html(src: &str) -> String {
-    Opts::new().to_html(src)
-}
-
 /// The code blocks of src (fenced and indented), in order.
 pub fn code_blocks(src: &str) -> Vec<CodeBlock> {
     let lines: Vec<&str> = src.split('\n').collect();
@@ -1457,7 +1452,7 @@ mod tests {
     fn summaries_and_blocks() {
         let o = Opts::new().link(link);
         assert_eq!(o.summary("First *line*\ngoes on.\n\nSecond."), "First <em>line</em>\ngoes on.".to_string());
-        assert_eq!(to_html("# Hi\n"), "<h1 id=\"hi\"><a class=\"anchor\" href=\"#hi\">§</a>Hi</h1>\n".to_string());
+        assert_eq!(Opts::new().to_html("# Hi\n"), "<h1 id=\"hi\"><a class=\"anchor\" href=\"#hi\">§</a>Hi</h1>\n".to_string());
         assert_eq!(Opts::new().heading_shift(1).to_html("# Hi\n"), "<h2 id=\"hi\"><a class=\"anchor\" href=\"#hi\">§</a>Hi</h2>\n".to_string());
         let bs =
             code_blocks("Text\n\n```\nlet x = 1;\n```\n\n```text\nno\n```\n\n    indented();\n");

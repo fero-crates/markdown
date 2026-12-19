@@ -1,6 +1,6 @@
 use std::bench::{Bencher, black_box};
 
-use markdown::{Opts, code_blocks, to_html};
+use markdown::{Opts, code_blocks};
 
 fn small_doc() -> &'static str {
     r#"# Fero Benchmark Guide
@@ -60,9 +60,10 @@ pub fn checksum(bytes: &[u8]) -> u32 {
 #[bench]
 fn bench_to_html_small(b: &mut Bencher) {
     let src = small_doc();
+    let opts = Opts::new();
     b.set_bytes(src.len() as u64);
     b.iter(|| {
-        let html = to_html(black_box(src));
+        let html = opts.to_html(black_box(src));
         black_box(html.len())
     });
 }

@@ -16,7 +16,7 @@ markdown = "0.2"
 ```fero
 use markdown::Opts;
 
-let html = markdown::to_html("# Hello\n\n```toml\nname = \"demo\"\n```\n");
+let html = Opts::new().to_html("# Hello\n\n```toml\nname = \"demo\"\n```\n");
 
 let custom = Opts::new()
     .heading_shift(1)
