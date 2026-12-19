@@ -53,14 +53,14 @@ pub fn summary<'a, 'b>(src: &str, o: &'b Opts<'a>) -> String {
     let mut para: Vec<&str> = Vec::new();
     for l in lines.iter() {
         let t = l.trim();
-        if t.len() == 0 {
-            if para.len() > 0 {
+        if t.is_empty() {
+            if !para.is_empty() {
                 break;
             }
             continue;
         }
-        if para.len() == 0 && (t.starts_with("#") || t.starts_with("```") || t.starts_with("~~~")) {
-            if t.starts_with("#") {
+        if para.is_empty() && (t.starts_with('#') || t.starts_with("```") || t.starts_with("~~~")) {
+            if t.starts_with('#') {
                 // (A heading first: the paragraph after it.)
                 continue;
             }
@@ -97,14 +97,14 @@ pub fn code_blocks(src: &str) -> Vec<CodeBlock> {
             in_para = false;
             continue;
         }
-        if !in_para && indent_of(l) >= 4 && l.trim().len() > 0 {
+        if !in_para && indent_of(l) >= 4 && !l.trim().is_empty() {
             let start = i;
             let mut code: Vec<String> = Vec::new();
-            while i < lines.len() && (indent_of(lines[i]) >= 4 || lines[i].trim().len() == 0) {
+            while i < lines.len() && (indent_of(lines[i]) >= 4 || lines[i].trim().is_empty()) {
                 code.push(strip_indent(lines[i], 4));
                 i += 1;
             }
-            while code.len() > 0 && code[code.len() - 1].trim().len() == 0 {
+            while !code.is_empty() && code[code.len() - 1].trim().is_empty() {
                 code.pop();
             }
             out.push(CodeBlock {
@@ -115,7 +115,7 @@ pub fn code_blocks(src: &str) -> Vec<CodeBlock> {
             in_para = false;
             continue;
         }
-        in_para = l.trim().len() > 0;
+        in_para = !l.trim().is_empty();
         i += 1;
     }
     out
@@ -180,7 +180,7 @@ fn fence_open(l: &str) -> Option<(u8, usize, usize, String)> {
         return None;
     }
     let info = t[n..].trim().to_string();
-    if c == b'`' && info.contains("`") {
+    if c == b'`' && info.contains('`') {
         return None;
     }
     Some((c, n, ind, info))
@@ -266,7 +266,7 @@ fn list_marker(l: &str) -> Option<(bool, u8, usize, usize)> {
     }
     let t = l.trim_start();
     let b = t.as_bytes();
-    if b.len() == 0 {
+    if b.is_empty() {
         return None;
     }
     if b[0] == b'-' || b[0] == b'*' || b[0] == b'+' {
@@ -277,7 +277,7 @@ fn list_marker(l: &str) -> Option<(bool, u8, usize, usize)> {
             return None;
         }
         let sp = indent_of(&t[1..]);
-        let sp = if sp > 4 || t[1..].trim().len() == 0 {
+        let sp = if sp > 4 || t[1..].trim().is_empty() {
             1
         } else {
             sp
@@ -299,7 +299,7 @@ fn list_marker(l: &str) -> Option<(bool, u8, usize, usize)> {
         return None;
     }
     let sp = indent_of(&t[n + 1..]);
-    let sp = if sp > 4 || t[n + 1..].trim().len() == 0 {
+    let sp = if sp > 4 || t[n + 1..].trim().is_empty() {
         1
     } else {
         sp
@@ -310,7 +310,7 @@ fn list_marker(l: &str) -> Option<(bool, u8, usize, usize)> {
 // A table's delimiter row: the columns' alignments.
 fn table_delims(l: &str) -> Option<Vec<u8>> {
     let t = l.trim();
-    if !t.contains("-") {
+    if !t.contains('-') {
         return None;
     }
     let cells = split_row(t);
@@ -318,14 +318,14 @@ fn table_delims(l: &str) -> Option<Vec<u8>> {
     for c in cells.iter() {
         let c = c.trim();
         let b = c.as_bytes();
-        if b.len() == 0 {
+        if b.is_empty() {
             return None;
         }
         let left = b[0] == b':';
         let right = b[b.len() - 1] == b':';
         let inner =
             &c[if left { 1 } else { 0 }..c.len() - if right && c.len() > 1 { 1 } else { 0 }];
-        if inner.len() == 0 {
+        if inner.is_empty() {
             return None;
         }
         for x in inner.bytes() {
@@ -347,7 +347,7 @@ fn table_delims(l: &str) -> Option<Vec<u8>> {
 }
 
 // The style attribute of column k's cells (al: the columns' alignments).
-fn align_style(al: &Vec<u8>, k: usize) -> String {
+fn align_style(al: &[u8], k: usize) -> String {
     if k >= al.len() {
         return String::new();
     }
@@ -362,10 +362,10 @@ fn align_style(al: &Vec<u8>, k: usize) -> String {
 // A table row's cells (the outer pipes dropped, \| kept as |).
 fn split_row(l: &str) -> Vec<String> {
     let mut t = l.trim();
-    if t.starts_with("|") {
+    if t.starts_with('|') {
         t = &t[1..];
     }
-    if t.ends_with("|") && !t.ends_with("\\|") {
+    if t.ends_with('|') && !t.ends_with("\\|") {
         t = &t[..t.len() - 1];
     }
     let mut out: Vec<String> = Vec::new();
@@ -399,7 +399,7 @@ fn interrupts(l: &str) -> bool {
     if fence_open(l).is_some() || heading(l).is_some() || is_hr(l) {
         return true;
     }
-    if indent_of(l) <= 3 && l.trim_start().starts_with(">") {
+    if indent_of(l) <= 3 && l.trim_start().starts_with('>') {
         return true;
     }
     match list_marker(l) {
@@ -442,7 +442,7 @@ fn take_refs(src: &str) -> (Vec<String>, HashMap<String, (String, String)>) {
                 continue;
             }
         }
-        prev_blank = l.trim().len() == 0;
+        prev_blank = l.trim().is_empty();
         out.push(l.to_string());
     }
     (out, refs)
@@ -450,16 +450,16 @@ fn take_refs(src: &str) -> (Vec<String>, HashMap<String, (String, String)>) {
 
 // [label]: url "title"
 fn ref_def(t: &str) -> Option<(String, String, String)> {
-    if !t.starts_with("[") {
+    if !t.starts_with('[') {
         return None;
     }
     let close = t.find("]:")?;
     let label = t[1..close].trim().to_string();
-    if label.len() == 0 {
+    if label.is_empty() {
         return None;
     }
     let rest = t[close + 2..].trim();
-    if rest.len() == 0 {
+    if rest.is_empty() {
         return None;
     }
     let (url, after) = match rest.find(' ') {
@@ -470,7 +470,7 @@ fn ref_def(t: &str) -> Option<(String, String, String)> {
         .trim_start_matches('<')
         .trim_end_matches('>')
         .to_string();
-    let title = if after.len() >= 2 && (after.starts_with("\"") || after.starts_with("'")) {
+    let title = if after.len() >= 2 && (after.starts_with('"') || after.starts_with('\'')) {
         after[1..after.len() - 1].to_string()
     } else {
         String::new()
@@ -484,7 +484,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
         let mut i = 0;
         while i < lines.len() {
             let l = lines[i];
-            if l.trim().len() == 0 {
+            if l.trim().is_empty() {
                 i += 1;
                 continue;
             }
@@ -501,11 +501,11 @@ impl<'a, 'b> Renderer<'a, 'b> {
             }
             if indent_of(l) >= 4 {
                 let mut code: Vec<String> = Vec::new();
-                while i < lines.len() && (indent_of(lines[i]) >= 4 || lines[i].trim().len() == 0) {
+                while i < lines.len() && (indent_of(lines[i]) >= 4 || lines[i].trim().is_empty()) {
                     code.push(strip_indent(lines[i], 4));
                     i += 1;
                 }
-                while code.len() > 0 && code[code.len() - 1].trim().len() == 0 {
+                while !code.is_empty() && code[code.len() - 1].trim().is_empty() {
                     code.pop();
                 }
                 out.push_str(code_block("", code.join("\n").as_str()).as_str());
@@ -521,13 +521,13 @@ impl<'a, 'b> Renderer<'a, 'b> {
                 i += 1;
                 continue;
             }
-            if l.trim_start().starts_with(">") {
+            if l.trim_start().starts_with('>') {
                 let mut inner: Vec<String> = Vec::new();
-                while i < lines.len() && lines[i].trim().len() > 0 {
+                while i < lines.len() && !lines[i].trim().is_empty() {
                     let t = lines[i].trim_start();
-                    if t.starts_with(">") {
+                    if t.starts_with('>') {
                         let x = &t[1..];
-                        inner.push((if x.starts_with(" ") { &x[1..] } else { x }).to_string());
+                        inner.push((if x.starts_with(' ') { &x[1..] } else { x }).to_string());
                     } else if interrupts(lines[i]) {
                         break;
                     } else {
@@ -548,7 +548,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
                 i = self.list(lines, i, &mut out);
                 continue;
             }
-            if i + 1 < lines.len() && l.contains("|") {
+            if i + 1 < lines.len() && l.contains('|') {
                 if let Some(al) = table_delims(lines[i + 1]) {
                     let head = split_row(l);
                     if head.len() == al.len() {
@@ -559,24 +559,24 @@ impl<'a, 'b> Renderer<'a, 'b> {
             }
             // A paragraph (or a setext heading).
             let mut para: Vec<&str> = Vec::new();
-            while i < lines.len() && lines[i].trim().len() > 0 {
-                if para.len() > 0 && interrupts(lines[i]) {
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                if !para.is_empty() && interrupts(lines[i]) {
                     let t = lines[i].trim();
                     // (--- under a paragraph is an h2.)
-                    if !(t.len() > 0
+                    if !(!t.is_empty()
                         && t.bytes().all(|c: u8| -> bool { c == b'-' })
                         && indent_of(lines[i]) <= 3)
                     {
                         break;
                     }
                 }
-                if para.len() > 0 && indent_of(lines[i]) <= 3 {
+                if !para.is_empty() && indent_of(lines[i]) <= 3 {
                     let t = lines[i].trim();
-                    if t.len() > 0
+                    if !t.is_empty()
                         && (t.bytes().all(|c: u8| -> bool { c == b'=' })
                             || t.bytes().all(|c: u8| -> bool { c == b'-' }))
                     {
-                        let level = if t.starts_with("=") { 1 } else { 2 };
+                        let level = if t.starts_with('=') { 1 } else { 2 };
                         out.push_str(self.heading(level, para.join("\n").trim()).as_str());
                         para.clear();
                         i += 1;
@@ -586,7 +586,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
                 para.push(lines[i].trim_start());
                 i += 1;
             }
-            if para.len() > 0 {
+            if !para.is_empty() {
                 out.push_str("<p>");
                 out.push_str(self.inlines(para.join("\n").trim_end()).as_str());
                 out.push_str("</p>\n");
@@ -615,7 +615,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
             let l = lines[i];
             match list_marker(l) {
                 Some((o2, m2, _, col)) if o2 == ordered && m2 == marker && indent_of(l) < 4 => {
-                    if pending_blank && items.len() > 0 {
+                    if pending_blank && !items.is_empty() {
                         loose = true;
                     }
                     pending_blank = false;
@@ -635,11 +635,11 @@ impl<'a, 'b> Renderer<'a, 'b> {
                             break;
                         }
                         let x = lines[i];
-                        if x.trim().len() == 0 {
+                        if x.trim().is_empty() {
                             // A blank: the item goes on if what follows is
                             // indented enough.
                             let mut j = i;
-                            while j < lines.len() && lines[j].trim().len() == 0 {
+                            while j < lines.len() && lines[j].trim().is_empty() {
                                 j += 1;
                             }
                             if j < lines.len() && indent_of(lines[j]) >= col {
@@ -684,7 +684,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
         }
         if ordered {
             if num != 1 {
-                out.push_str(format!("<ol start=\"{}\">\n", num).as_str());
+                let _ = std::fmt::write(out, format_args!("<ol start=\"{}\">\n", num));
             } else {
                 out.push_str("<ol>\n");
             }
@@ -712,13 +712,18 @@ impl<'a, 'b> Renderer<'a, 'b> {
     fn table(&mut self, lines: &[&str], start: usize, al: Vec<u8>, out: &mut String) -> usize {
         out.push_str("<table>\n<thead><tr>");
         for (k, c) in split_row(lines[start]).iter().enumerate() {
-            out.push_str(
-                format!("<th{}>{}</th>", align_style(&al, k), self.inlines(c.as_str())).as_str(),
+            let _ = std::fmt::write(
+                out,
+                format_args!(
+                    "<th{}>{}</th>",
+                    align_style(al.as_slice(), k),
+                    self.inlines(c.as_str())
+                ),
             );
         }
         out.push_str("</tr></thead>\n<tbody>\n");
         let mut i = start + 2;
-        while i < lines.len() && lines[i].trim().len() > 0 && !interrupts(lines[i]) {
+        while i < lines.len() && !lines[i].trim().is_empty() && !interrupts(lines[i]) {
             let cells = split_row(lines[i]);
             out.push_str("<tr>");
             for k in 0..al.len() {
@@ -727,9 +732,13 @@ impl<'a, 'b> Renderer<'a, 'b> {
                 } else {
                     String::new()
                 };
-                out.push_str(
-                    format!("<td{}>{}</td>", align_style(&al, k), self.inlines(c.as_str()))
-                        .as_str(),
+                let _ = std::fmt::write(
+                    out,
+                    format_args!(
+                        "<td{}>{}</td>",
+                        align_style(al.as_slice(), k),
+                        self.inlines(c.as_str())
+                    ),
                 );
             }
             out.push_str("</tr>\n");
@@ -798,9 +807,9 @@ impl<'a, 'b> Renderer<'a, 'b> {
             if c == b'<' {
                 if let Some(end) = s[i..].find('>') {
                     let inner = &s[i + 1..i + end];
-                    let is_url = (inner.starts_with("http://") || inner.starts_with("https://") || inner.starts_with("mailto:")) && !inner.contains(" ");
+                    let is_url = (inner.starts_with("http://") || inner.starts_with("https://") || inner.starts_with("mailto:")) && !inner.contains(' ');
                     let is_mail =
-                        !inner.contains(" ") && inner.contains("@") && !inner.contains(":");
+                        !inner.contains(' ') && inner.contains('@') && !inner.contains(':');
                     if is_url || is_mail {
                         out.push_str(escape(&s[text_start..i]).as_str());
                         let href = if is_mail {
@@ -808,9 +817,9 @@ impl<'a, 'b> Renderer<'a, 'b> {
                         } else {
                             inner.to_string()
                         };
-                        out.push_str(
-                            format!("<a href=\"{}\">{}</a>", escape(href.as_str()), escape(inner))
-                                .as_str(),
+                        let _ = std::fmt::write(
+                            &mut out,
+                            format_args!("<a href=\"{}\">{}</a>", escape(href.as_str()), escape(inner)),
                         );
                         i = i + end + 1;
                         text_start = i;
@@ -924,7 +933,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
         if after < b.len() && b[after] == b'[' {
             if let Some(e) = s[after..].find(']') {
                 let l2 = &s[after + 1..after + e];
-                if l2.len() > 0 {
+                if !l2.is_empty() {
                     label = l2.to_string();
                 }
                 next = after + e + 1;
@@ -960,7 +969,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
         if img {
             return format!("<img src=\"{}\" alt=\"{}\">", escape(href), escape(text));
         }
-        let t = if title.len() > 0 {
+        let t = if !title.is_empty() {
             format!(" title=\"{}\"", escape(title))
         } else {
             String::new()
@@ -1078,7 +1087,7 @@ fn find_backticks(b: &[u8], from: usize, n: usize) -> Option<usize> {
 // ends when both have one.
 fn code_span(s: &str) -> String {
     let t = s.replace("\n", " ");
-    if t.len() >= 2 && t.starts_with(" ") && t.ends_with(" ") && t.trim().len() > 0 {
+    if t.len() >= 2 && t.starts_with(' ') && t.ends_with(' ') && !t.trim().is_empty() {
         return t[1..t.len() - 1].to_string();
     }
     t
@@ -1114,10 +1123,10 @@ fn matching_paren(b: &[u8], open: usize) -> Option<usize> {
 pub fn is_doc_path(s: &str) -> bool {
     // (path#fragment: a part of the page.)
     let s = match s.find('#') {
-        Some(k) if k > 0 && !s[k + 1..].contains(" ") => &s[..k],
+        Some(k) if k > 0 && !s[k + 1..].contains(' ') => &s[..k],
         _ => s,
     };
-    if s.len() == 0 || s.contains("/") || s.contains(" ") || s.contains(".") && !s.contains("::") {
+    if s.is_empty() || s.contains('/') || s.contains(' ') || s.contains('.') && !s.contains("::") {
         return false;
     }
     let t = match s.find('@') {
@@ -1125,7 +1134,7 @@ pub fn is_doc_path(s: &str) -> bool {
         None => s,
     };
     let t = t.trim_end_matches("()").trim_end_matches('!');
-    if t.len() == 0 {
+    if t.is_empty() {
         return false;
     }
     for c in t.bytes() {
@@ -1148,7 +1157,7 @@ pub fn slug(s: &str) -> String {
         if c.is_alphanumeric() || c == '_' {
             out.push(c);
             dash = false;
-        } else if !dash && out.len() > 0 {
+        } else if !dash && !out.is_empty() {
             out.push('-');
             dash = true;
         }
@@ -1221,7 +1230,10 @@ pub fn highlight(code: &str) -> String {
     let mut out = String::with_capacity(code.len() * 2);
     let mut i = 0;
     let span = |out: &mut String, cls: &str, text: &str| {
-        out.push_str(format!("<span class=\"{}\">{}</span>", cls, escape(text)).as_str());
+        let _ = std::fmt::write(
+            out,
+            format_args!("<span class=\"{}\">{}</span>", cls, escape(text)),
+        );
     };
     while i < b.len() {
         let c = b[i];
