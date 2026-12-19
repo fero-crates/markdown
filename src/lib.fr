@@ -59,16 +59,16 @@ pub fn to_html<'a, 'b>(src: &str, o: &'b Opts<'a>) -> String {
 ///
 /// Returning `None` falls back to the built-in `syntax` highlighter (or
 /// HTML-escaped plain text for unknown languages).
-pub fn to_html_with_highlighter<'a, 'b>(
+pub fn to_html_with_highlighter<'a, 'b, F: Fn(&str, &str) -> Option<String>>(
     src: &str,
     o: &'b Opts<'a>,
-    highlighter: &'b dyn Fn(&str, &str) -> Option<String>,
+    highlighter: F,
 ) -> String {
     let (lines, refs) = take_refs(src);
     let mut r = Renderer {
         o,
         refs,
-        highlighter: Some(highlighter),
+        highlighter: Some(&highlighter),
     };
     let v: Vec<&str> = lines
         .iter()
@@ -1511,15 +1511,14 @@ mod tests {
         // Custom highlighter hook
         let f = |x: &str| -> Option<String> { link(x) };
         let o = Opts { link: &f, shift: 0 };
-        let custom = |lang: &str, code: &str| -> Option<String> {
-            if lang == "custom" {
-                Some(format!("<b>{}</b>", escape(code)))
-            } else {
-                None
-            }
-        };
         assert_eq!(
-            to_html_with_highlighter("```custom\nhi\n```", &o, &custom),
+            to_html_with_highlighter("```custom\nhi\n```", &o, |lang: &str, code: &str| {
+                if lang == "custom" {
+                    Some(format!("<b>{}</b>", escape(code)))
+                } else {
+                    None
+                }
+            }),
             "<pre class=\"lang-custom\"><code><b>hi</b></code></pre>\n".to_string()
         );
     }
