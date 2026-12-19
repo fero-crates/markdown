@@ -1,8 +1,11 @@
 //! Markdown to HTML for documentation (CommonMark blocks and inlines,
-//! tables, strikethrough, intra-doc links, and Fero syntax highlighting).
+//! tables, strikethrough, intra-doc links, and multi-language syntax
+//! highlighting powered by `syntax`).
 //! Raw HTML is shown as text.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::OnceLock};
+
+use syntax::{HighlightKind, LineState, SyntaxSet, Token};
 
 /// How a page's documentation is rendered: intra-doc links resolved by
 /// link (a path as written, Err when it names nothing: the text stays),
@@ -39,7 +42,34 @@ pub fn escape(s: &str) -> String {
 /// The documentation src as HTML.
 pub fn to_html<'a, 'b>(src: &str, o: &'b Opts<'a>) -> String {
     let (lines, refs) = take_refs(src);
-    let mut r = Renderer { o, refs };
+    let mut r = Renderer {
+        o,
+        refs,
+        highlighter: None,
+    };
+    let v: Vec<&str> = lines
+        .iter()
+        .map(|l: &String| -> &str { l.as_str() })
+        .collect();
+    r.blocks(v.as_slice())
+}
+
+/// Renders Markdown `src` to HTML using a custom code-block highlighter
+/// callback `highlighter(lang, code) -> Option<String>`.
+///
+/// Returning `None` falls back to the built-in `syntax` highlighter (or
+/// HTML-escaped plain text for unknown languages).
+pub fn to_html_with_highlighter<'a, 'b>(
+    src: &str,
+    o: &'b Opts<'a>,
+    highlighter: &'b dyn Fn(&str, &str) -> Option<String>,
+) -> String {
+    let (lines, refs) = take_refs(src);
+    let mut r = Renderer {
+        o,
+        refs,
+        highlighter: Some(highlighter),
+    };
     let v: Vec<&str> = lines
         .iter()
         .map(|l: &String| -> &str { l.as_str() })
@@ -68,7 +98,11 @@ pub fn summary<'a, 'b>(src: &str, o: &'b Opts<'a>) -> String {
         }
         para.push(t);
     }
-    let mut r = Renderer { o, refs };
+    let mut r = Renderer {
+        o,
+        refs,
+        highlighter: None,
+    };
     r.inlines(para.join("\n").as_str())
 }
 
@@ -126,6 +160,7 @@ pub fn code_blocks(src: &str) -> Vec<CodeBlock> {
 struct Renderer<'a, 'b> {
     o: &'b Opts<'a>,
     refs: HashMap<String, (String, String)>,
+    highlighter: Option<&'b dyn Fn(&str, &str) -> Option<String>>,
 }
 
 fn indent_of(l: &str) -> usize {
@@ -468,10 +503,9 @@ fn ref_def(t: &str) -> Option<(String, String, String)> {
     if rest.is_empty() {
         return None;
     }
-    let (url, after) = match rest.find(' ') {
-        Some(k) => (&rest[..k], rest[k..].trim()),
-        None => (rest, ""),
-    };
+    let (url, after) = rest
+        .find(' ')
+        .map_or((rest, ""), |k| (&rest[..k], rest[k..].trim()));
     let url = url
         .trim_start_matches('<')
         .trim_end_matches('>')
@@ -502,7 +536,9 @@ impl<'a, 'b> Renderer<'a, 'b> {
                     i += 1;
                 }
                 i += 1;
-                out.push_str(code_block(info.as_str(), code.join("\n").as_str()).as_str());
+                out.push_str(
+                    code_block(info.as_str(), code.join("\n").as_str(), self.highlighter).as_str(),
+                );
                 continue;
             }
             if indent_of(l) >= 4 {
@@ -514,7 +550,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
                 while !code.is_empty() && code[code.len() - 1].trim().is_empty() {
                     code.pop();
                 }
-                out.push_str(code_block("", code.join("\n").as_str()).as_str());
+                out.push_str(code_block("", code.join("\n").as_str(), self.highlighter).as_str());
                 continue;
             }
             if let Some((level, text)) = heading(l) {
@@ -915,10 +951,9 @@ impl<'a, 'b> Renderer<'a, 'b> {
         if after < b.len() && b[after] == b'(' {
             if let Some(end) = matching_paren(b, after) {
                 let inner = s[after + 1..end].trim();
-                let (url, title) = match inner.find(" \"") {
-                    Some(k) => (inner[..k].trim(), inner[k + 2..].trim_end_matches('"')),
-                    None => (inner, ""),
-                };
+                let (url, title) = inner.find(" \"").map_or((inner, ""), |k| {
+                    (inner[..k].trim(), inner[k + 2..].trim_end_matches('"'))
+                });
                 let url = url.trim_start_matches('<').trim_end_matches('>');
                 // (A path as the URL: an intra-doc link; naming nothing,
                 // the text alone.)
@@ -965,10 +1000,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
         if !is_doc_path(target.as_str()) {
             return None;
         }
-        match (self.o.link)(target.as_str()) {
-            Some(u) => Some((self.anchor(text, u.as_str(), "", false), next)),
-            None => None,
-        }
+        (self.o.link)(target.as_str()).map(|u| (self.anchor(text, u.as_str(), "", false), next))
     }
 
     fn anchor(&mut self, text: &str, href: &str, title: &str, img: bool) -> String {
@@ -1135,10 +1167,7 @@ fn is_doc_path(s: &str) -> bool {
     if s.is_empty() || s.contains('/') || s.contains(' ') || s.contains('.') && !s.contains("::") {
         return false;
     }
-    let t = match s.find('@') {
-        Some(k) => &s[k + 1..],
-        None => s,
-    };
+    let t = s.find('@').map_or(s, |k| &s[k + 1..]);
     let t = t.trim_end_matches("()").trim_end_matches('!');
     if t.is_empty() {
         return false;
@@ -1191,7 +1220,18 @@ pub fn is_fero(info: &str) -> bool {
         || lang.starts_with("ignore-")
 }
 
-fn code_block(info: &str, code: &str) -> String {
+fn first_info_token(info: &str) -> &str {
+    info.split(|c: char| -> bool { c == ',' || c == ' ' })
+        .next()
+        .unwrap_or("")
+        .trim()
+}
+
+fn code_block(
+    info: &str,
+    code: &str,
+    custom: Option<&dyn Fn(&str, &str) -> Option<String>>,
+) -> String {
     if is_fero(info) {
         // (Lines starting with "# " are compiled in doctests, not shown.)
         let mut shown: Vec<&str> = Vec::new();
@@ -1206,6 +1246,13 @@ fn code_block(info: &str, code: &str) -> String {
                 l
             });
         }
+        let body_src = shown.join("\n");
+        let lang = first_info_token(info);
+        let hl_lang = if lang == "rust" { "rust" } else { "fero" };
+        let html = custom
+            .and_then(|f| f(hl_lang, body_src.as_str()))
+            .or_else(|| highlight_lang(hl_lang, body_src.as_str()))
+            .unwrap_or_else(|| escape(body_src.as_str()));
         let mut cls = "fero".to_string();
         if info.contains("ignore") {
             cls.push_str(" ignore");
@@ -1216,262 +1263,148 @@ fn code_block(info: &str, code: &str) -> String {
         if info.contains("compile_fail") {
             cls.push_str(" compile-fail");
         }
-        return format!("<pre class=\"{}\"><code>{}</code></pre>\n", cls, highlight(shown.join("\n").as_str()));
+        return format!("<pre class=\"{}\"><code>{}</code></pre>\n", cls, html);
+    }
+
+    let lang = first_info_token(info);
+    if !lang.is_empty() && lang != "text" && lang != "plain" && lang != "txt" {
+        if let Some(html) = custom
+            .and_then(|f| f(lang, code))
+            .or_else(|| highlight_lang(lang, code))
+        {
+            return format!(
+                "<pre class=\"lang-{}\"><code>{}</code></pre>\n",
+                escape(lang),
+                html
+            );
+        }
     }
     format!("<pre><code>{}</code></pre>\n", escape(code))
 }
 
-const KEYWORDS: [&'static str; 45] = [
-    "as", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn",
-    "for", "if", "impl", "in", "let", "loop", "match", "mod", "mut", "pub", "return", "self",
-    "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where",
-    "while", "async", "await", "box", "macro", "move", "ref", "try", "union", "yield", "default",
-    "quote",
-];
+static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 
-/// fero code as HTML, its tokens in spans (kw, string, comment, number,
-/// attr, lifetime).
-pub fn highlight(code: &str) -> String {
-    let b = code.as_bytes();
+fn syntax_set() -> &'static SyntaxSet {
+    SYNTAX_SET.get_or_init(SyntaxSet::builtin)
+}
+
+fn highlight_class(kind: HighlightKind) -> Option<&'static str> {
+    match kind {
+        HighlightKind::Plain
+        | HighlightKind::Variable
+        | HighlightKind::Parameter
+        | HighlightKind::Operator
+        | HighlightKind::Punctuation
+        | HighlightKind::Bracket => None,
+        HighlightKind::Comment => Some("comment"),
+        HighlightKind::DocComment => Some("doccomment"),
+        HighlightKind::String | HighlightKind::Code => Some("string"),
+        HighlightKind::Escape => Some("escape"),
+        HighlightKind::Number => Some("number"),
+        HighlightKind::Keyword => Some("kw"),
+        HighlightKind::KeywordControl => Some("kw-2"),
+        HighlightKind::Type => Some("type"),
+        HighlightKind::Function | HighlightKind::Method => Some("fn"),
+        HighlightKind::Property => Some("prop"),
+        HighlightKind::Constant => Some("constant"),
+        HighlightKind::Macro => Some("macro"),
+        HighlightKind::Attribute => Some("attr"),
+        HighlightKind::Tag => Some("tag"),
+        HighlightKind::Label => Some("lifetime"),
+        HighlightKind::Namespace => Some("mod"),
+        HighlightKind::Heading => Some("heading"),
+        HighlightKind::Emphasis => Some("emphasis"),
+        HighlightKind::Strong => Some("strong"),
+        HighlightKind::Link => Some("link"),
+        HighlightKind::DiffAdd => Some("diff-add"),
+        HighlightKind::DiffDelete => Some("diff-del"),
+    }
+}
+
+fn render_tokens_html(line: &str, tokens: &[Token], out: &mut String) {
+    let mut pos = 0usize;
+    for tok in tokens.iter() {
+        let start = tok.start.min(line.len());
+        let end = tok.end.min(line.len());
+        if start > pos {
+            out.push_str(escape(&line[pos..start]).as_str());
+        }
+        if end > start {
+            let slice = &line[start..end];
+            match highlight_class(tok.kind) {
+                Some(cls) => {
+                    let _ = std::fmt::write(
+                        out,
+                        format_args!("<span class=\"{}\">{}</span>", cls, escape(slice)),
+                    );
+                }
+                None => out.push_str(escape(slice).as_str()),
+            }
+            pos = end;
+        }
+    }
+    if pos < line.len() {
+        out.push_str(escape(&line[pos..]).as_str());
+    }
+}
+
+/// Highlights `code` in `lang` (by language name, alias, or file extension)
+/// into HTML `<span>` markup, returning `None` if `lang` is not recognized.
+pub fn highlight_lang(lang: &str, code: &str) -> Option<String> {
+    let set = syntax_set();
+    let grammar = set
+        .find_by_name(lang)
+        .or_else(|| set.find_by_extension(lang))?;
+    let hl = set.highlighter(grammar);
     let mut out = String::with_capacity(code.len() * 2);
-    let mut i = 0;
-    let span = |out: &mut String, cls: &str, text: &str| {
-        let _ = std::fmt::write(
-            out,
-            format_args!("<span class=\"{}\">{}</span>", cls, escape(text)),
-        );
+    let mut state = LineState::root();
+    for (idx, raw_line) in code.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let (tokens, next) = hl.highlight_line(&state, line);
+        render_tokens_html(line, tokens.as_slice(), &mut out);
+        state = next;
+    }
+    Some(out)
+}
+
+/// Highlights `code` in `lang` line-by-line into one HTML string per source
+/// line (ideal for numbered source viewers such as `fero doc`).
+///
+/// Falls back to HTML-escaped plain text when `lang` is not recognized.
+pub fn highlight_lines(lang: &str, code: &str) -> Vec<String> {
+    let trimmed = code.strip_suffix('\n').unwrap_or(code);
+    let set = syntax_set();
+    let grammar = set
+        .find_by_name(lang)
+        .or_else(|| set.find_by_extension(lang));
+    let Some(g) = grammar else {
+        return trimmed
+            .split('\n')
+            .map(|raw| escape(raw.strip_suffix('\r').unwrap_or(raw)))
+            .collect();
     };
-    while i < b.len() {
-        let c = b[i];
-        // Comments.
-        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
-            let mut e = i;
-            while e < b.len() && b[e] != b'\n' {
-                e += 1;
-            }
-            span(
-                &mut out,
-                if i + 2 < b.len() && (b[i + 2] == b'/' || b[i + 2] == b'!') {
-                    "doccomment"
-                } else {
-                    "comment"
-                },
-                &code[i..e],
-            );
-            i = e;
-            continue;
-        }
-        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
-            let mut depth = 0;
-            let mut e = i;
-            while e < b.len() {
-                if e + 1 < b.len() && b[e] == b'/' && b[e + 1] == b'*' {
-                    depth += 1;
-                    e += 2;
-                    continue;
-                }
-                if e + 1 < b.len() && b[e] == b'*' && b[e + 1] == b'/' {
-                    depth -= 1;
-                    e += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                    continue;
-                }
-                e += 1;
-            }
-            span(&mut out, "comment", &code[i..e]);
-            i = e;
-            continue;
-        }
-        // Strings: "..", r#".."#, b"..", `..` (templates).
-        if c == b'"'
-            || c == b'`'
-            || ((c == b'r' || c == b'b')
-                && i + 1 < b.len()
-                && (b[i + 1] == b'"' || b[i + 1] == b'#' || (c == b'b' && b[i + 1] == b'r')))
-                && (i == 0 || !is_ident_byte(b[i - 1]))
-        {
-            let e = string_end(b, i);
-            if e > i {
-                span(&mut out, "string", &code[i..e]);
-                i = e;
-                continue;
-            }
-        }
-        // Chars and labels.
-        if c == b'\'' {
-            let e = char_end(b, i);
-            if e > i {
-                span(&mut out, "string", &code[i..e]);
-                i = e;
-                continue;
-            }
-            let mut e = i + 1;
-            while e < b.len() && is_ident_byte(b[e]) {
-                e += 1;
-            }
-            span(&mut out, "lifetime", &code[i..e]);
-            i = e;
-            continue;
-        }
-        // Attributes.
-        if c == b'#'
-            && i + 1 < b.len()
-            && (b[i + 1] == b'[' || (b[i + 1] == b'!' && i + 2 < b.len() && b[i + 2] == b'['))
-        {
-            let mut depth = 0;
-            let mut e = i;
-            while e < b.len() {
-                if b[e] == b'[' {
-                    depth += 1;
-                }
-                if b[e] == b']' {
-                    depth -= 1;
-                    if depth == 0 {
-                        e += 1;
-                        break;
-                    }
-                }
-                e += 1;
-            }
-            span(&mut out, "attr", &code[i..e]);
-            i = e;
-            continue;
-        }
-        if c >= b'0' && c <= b'9' && (i == 0 || !is_ident_byte(b[i - 1])) {
-            let mut e = i;
-            while e < b.len()
-                && (is_ident_byte(b[e])
-                    || (b[e] == b'.' && e + 1 < b.len() && b[e + 1] >= b'0' && b[e + 1] <= b'9'))
-            {
-                e += 1;
-            }
-            span(&mut out, "number", &code[i..e]);
-            i = e;
-            continue;
-        }
-        if is_ident_byte(c) && !(c >= b'0' && c <= b'9') {
-            let mut e = i;
-            while e < b.len() && is_ident_byte(b[e]) {
-                e += 1;
-            }
-            let w = &code[i..e];
-            let mut kw = false;
-            for k in KEYWORDS.iter() {
-                if *k == w {
-                    kw = true;
-                }
-            }
-            if kw {
-                span(
-                    &mut out,
-                    if w == "self" || w == "Self" || w == "true" || w == "false" {
-                        "kw-2"
-                    } else {
-                        "kw"
-                    },
-                    w,
-                );
-            } else if e < b.len() && b[e] == b'!' {
-                span(&mut out, "macro", w);
-            } else {
-                out.push_str(escape(w).as_str());
-            }
-            i = e;
-            continue;
-        }
-        // (Whole characters: a byte at a time would split UTF-8.)
-        let mut e = i + 1;
-        while e < b.len() && (b[e] & 0xc0) == 0x80 {
-            e += 1;
-        }
-        out.push_str(escape(&code[i..e]).as_str());
-        i = e;
+    let hl = set.highlighter(g);
+    let mut state = LineState::root();
+    let mut out = Vec::new();
+    for raw_line in trimmed.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let (tokens, next) = hl.highlight_line(&state, line);
+        let mut buf = String::with_capacity(line.len() * 2);
+        render_tokens_html(line, tokens.as_slice(), &mut buf);
+        out.push(buf);
+        state = next;
     }
     out
 }
 
-fn is_ident_byte(c: u8) -> bool {
-    is_alnum(c) || c == b'_'
-}
-
-// The end of the string literal at b[i] (i when it is none).
-fn string_end(b: &[u8], i: usize) -> usize {
-    let mut j = i;
-    if b[j] == b'b' {
-        j += 1;
-    }
-    if j < b.len() && b[j] == b'r' {
-        j += 1;
-        let mut hashes = 0;
-        while j < b.len() && b[j] == b'#' {
-            hashes += 1;
-            j += 1;
-        }
-        if j >= b.len() || b[j] != b'"' {
-            return i;
-        }
-        j += 1;
-        while j < b.len() {
-            if b[j] == b'"' {
-                let mut k = 0;
-                while k < hashes && j + 1 + k < b.len() && b[j + 1 + k] == b'#' {
-                    k += 1;
-                }
-                if k == hashes {
-                    return j + 1 + hashes;
-                }
-            }
-            j += 1;
-        }
-        return b.len();
-    }
-    if j >= b.len() || (b[j] != b'"' && b[j] != b'`') {
-        return i;
-    }
-    let q = b[j];
-    j += 1;
-    while j < b.len() {
-        if b[j] == b'\\' {
-            j += 2;
-            continue;
-        }
-        if b[j] == q {
-            return j + 1;
-        }
-        j += 1;
-    }
-    b.len()
-}
-
-// The end of the char literal at b[i] ('a', '\n', '\u{..}'), or i.
-fn char_end(b: &[u8], i: usize) -> usize {
-    let mut j = i + 1;
-    if j >= b.len() {
-        return i;
-    }
-    if b[j] == b'\\' {
-        j += 1;
-        while j < b.len() && b[j] != b'\'' && b[j] != b'\n' {
-            j += 1;
-        }
-        return if j < b.len() && b[j] == b'\'' {
-            j + 1
-        } else {
-            i
-        };
-    }
-    // One character (UTF-8).
-    j += 1;
-    while j < b.len() && (b[j] & 0xc0) == 0x80 {
-        j += 1;
-    }
-    if j < b.len() && b[j] == b'\'' {
-        j + 1
-    } else {
-        i
-    }
+/// Fero code as HTML with semantic token spans (`kw`, `kw-2`, `string`,
+/// `comment`, `doccomment`, `number`, `attr`, `lifetime`, `fn`, `type`,
+/// `macro`, etc.).
+pub fn highlight(code: &str) -> String {
+    highlight_lang("fero", code).unwrap_or_else(|| escape(code))
 }
 
 #[cfg(test)]
@@ -1550,7 +1483,44 @@ mod tests {
 
     #[test]
     fn highlighting() {
-        assert_eq!(highlight("fn f(s: &str) -> u8 { // c\n    'a' as u8 + r#\"x\"# .len() }"), "<span class=\"kw\">fn</span> f(s: &amp;str) -&gt; u8 { <span class=\"comment\">// c</span>\n    <span class=\"string\">'a'</span> <span class=\"kw\">as</span> u8 + <span class=\"string\">r#&quot;x&quot;#</span> .len() }".to_string());
-        assert_eq!(highlight("#[test] 'outer: `t ${x}` 0x1f"), "<span class=\"attr\">#[test]</span> <span class=\"lifetime\">'outer</span>: <span class=\"string\">`t ${x}`</span> <span class=\"number\">0x1f</span>".to_string());
+        let h = highlight("fn f(s: &str) -> u8 { // c\n    'a' as u8 + r#\"x\"#.len() }");
+        assert!(h.contains("<span class=\"kw\">fn</span>"));
+        assert!(h.contains("<span class=\"fn\">f</span>"));
+        assert!(h.contains("<span class=\"type\">str</span>"));
+        assert!(h.contains("<span class=\"comment\">// c</span>"));
+        assert!(h.contains("<span class=\"string\">'a'</span>"));
+        assert!(h.contains("<span class=\"string\">r#&quot;x&quot;#</span>"));
+
+        let h2 = highlight("#[test] 'outer: 0x1f");
+        assert!(h2.contains("<span class=\"attr\">#[test]</span>"));
+        assert!(h2.contains("<span class=\"lifetime\">'outer</span>"));
+        assert!(h2.contains("<span class=\"number\">0x1f</span>"));
+
+        // Multi-language fenced code block highlighting via `syntax`
+        let toml_html = md("```toml\n[dependencies]\nsyntax = \"0.2\"\n```");
+        assert!(toml_html.contains("<pre class=\"lang-toml\"><code>"));
+        assert!(toml_html.contains("<span class=\"string\">&quot;0.2&quot;</span>"));
+
+        // Per-line highlighting preserves multi-line block comments cleanly
+        let lines = highlight_lines("fero", "/* multi\nline */\nlet x = 1;\n");
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("<span class=\"comment\">/* multi</span>"));
+        assert!(lines[1].contains("<span class=\"comment\">line */</span>"));
+        assert!(lines[2].contains("<span class=\"kw\">let</span>"));
+
+        // Custom highlighter hook
+        let f = |x: &str| -> Option<String> { link(x) };
+        let o = Opts { link: &f, shift: 0 };
+        let custom = |lang: &str, code: &str| -> Option<String> {
+            if lang == "custom" {
+                Some(format!("<b>{}</b>", escape(code)))
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            to_html_with_highlighter("```custom\nhi\n```", &o, &custom),
+            "<pre class=\"lang-custom\"><code><b>hi</b></code></pre>\n".to_string()
+        );
     }
 }
