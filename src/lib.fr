@@ -371,25 +371,31 @@ fn split_row(l: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     let b = t.as_bytes();
+    let mut start = 0;
     let mut i = 0;
     let mut in_code = false;
     while i < b.len() {
         if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] == b'|' {
+            cur.push_str(&t[start..i]);
             cur.push('|');
             i += 2;
+            start = i;
             continue;
         }
         if b[i] == b'`' {
             in_code = !in_code;
         }
         if b[i] == b'|' && !in_code {
+            cur.push_str(&t[start..i]);
             out.push(cur.trim().to_string());
             cur = String::new();
-        } else {
-            cur.push_str(&t[i..i + 1]);
+            i += 1;
+            start = i;
+            continue;
         }
         i += 1;
     }
+    cur.push_str(&t[start..]);
     out.push(cur.trim().to_string());
     out
 }
