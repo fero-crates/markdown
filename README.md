@@ -14,13 +14,21 @@ markdown = "0.2"
 ```
 
 ```fero
-use markdown::Opts;
+use markdown::{Hooks, Opts};
+
+struct DocHooks;
+
+impl Hooks for DocHooks {
+    fn link(&self, path: &str) -> Option<String> {
+        Some(format!("/docs/{}.html", path))
+    }
+}
 
 let html = Opts::new().to_html("# Hello\n\n```toml\nname = \"demo\"\n```\n");
 
 let custom = Opts::new()
     .heading_shift(1)
-    .link(|path| Some(format!("/docs/{}.html", path)))
+    .hooks(&DocHooks)
     .to_html("See [`Widget`].");
 ```
 

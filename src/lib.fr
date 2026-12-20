@@ -2,19 +2,60 @@
 //! tables, strikethrough, intra-doc links, and multi-language syntax
 //! highlighting powered by `syntax`).
 //! Raw HTML is shown as text.
+//!
+//! # Examples
+//!
+//! ```
+//! use markdown::{Hooks, Opts};
+//!
+//! struct DocHooks;
+//!
+//! impl Hooks for DocHooks {
+//!     fn link(&self, path: &str) -> Option<String> {
+//!         Some(format!("/docs/{}.html", path))
+//!     }
+//! }
+//!
+//! let html = Opts::new()
+//!     .heading_shift(1)
+//!     .hooks(&DocHooks)
+//!     .to_html("# Intro\n\nSee [`Widget`].\n");
+//! assert!(html.contains("<h2 id=\"intro\">"));
+//! assert!(html.contains("href=\"/docs/Widget.html\""));
+//! ```
 
 use std::{collections::HashMap, sync::OnceLock};
 
 use syntax::{HighlightKind, LineState, SyntaxSet, Token};
 
-/// Options builder for rendering Markdown to HTML.
+/// Optional customization hooks for Markdown rendering.
+///
+/// Implement only the methods you need; defaults leave intra-doc links
+/// unresolved and use the built-in `syntax` highlighter for code blocks.
+pub trait Hooks {
+    /// Resolves a bracketed intra-doc path (such as ``[`Vec`]`` or
+    /// `[Vec::new]`) into a target URL. Returning `None` leaves the original
+    /// text untouched.
+    fn link(&self, _path: &str) -> Option<String> {
+        None
+    }
+
+    /// Highlights a fenced code block for `lang` into HTML markup.
+    /// Returning `None` falls back to the built-in `syntax` highlighter (or
+    /// HTML-escaped plain text for unknown languages).
+    fn highlight(&self, _lang: &str, _code: &str) -> Option<String> {
+        None
+    }
+}
+
+/// Zero-allocation options builder for rendering Markdown to HTML.
 ///
 /// Use [`Opts::new`] followed by chained configuration methods
-/// ([`Opts::link`], [`Opts::highlighter`], [`Opts::heading_shift`]), then call
-/// [`Opts::to_html`] or [`Opts::summary`].
+/// ([`Opts::hooks`], [`Opts::heading_shift`]), then call [`Opts::to_html`] or
+/// [`Opts::summary`].
+#[derive(Clone, Copy)]
 pub struct Opts<'a> {
-    link: Option<Box<dyn Fn(&str) -> Option<String> + 'a>>,
-    highlighter: Option<Box<dyn Fn(&str, &str) -> Option<String> + 'a>>,
+    hooks: Option<&'a dyn Hooks>,
     shift: usize,
 }
 
@@ -25,32 +66,19 @@ impl<'a> Default for Opts<'a> {
 }
 
 impl<'a> Opts<'a> {
-    /// Creates default Markdown rendering options (no intra-doc link resolver,
-    /// no heading shift, built-in `syntax` code highlighting).
+    /// Creates default Markdown rendering options (no hooks, no heading shift,
+    /// built-in `syntax` code highlighting).
     pub fn new() -> Opts<'a> {
         Opts {
-            link: None,
-            highlighter: None,
+            hooks: None,
             shift: 0,
         }
     }
 
-    /// Sets an intra-doc link resolver called for bracketed doc paths
-    /// (such as ``[`Vec`]`` or `[Vec::new]`). Returning `None` leaves the
-    /// original text untouched.
-    pub fn link<F: Fn(&str) -> Option<String> + 'a>(mut self, resolver: F) -> Opts<'a> {
-        self.link = Some(Box::new(resolver));
-        self
-    }
-
-    /// Sets a custom code-block highlighter `(lang, code) -> Option<String>`.
-    /// Returning `None` falls back to the built-in `syntax` highlighter (or
-    /// HTML-escaped plain text for unknown languages).
-    pub fn highlighter<F: Fn(&str, &str) -> Option<String> + 'a>(
-        mut self,
-        highlighter: F,
-    ) -> Opts<'a> {
-        self.highlighter = Some(Box::new(highlighter));
+    /// Attaches custom rendering [`Hooks`] (intra-doc link resolution and/or
+    /// custom code-block highlighting).
+    pub fn hooks<H: Hooks + ?Sized>(mut self, hooks: &'a H) -> Opts<'a> {
+        self.hooks = Some(hooks);
         self
     }
 
@@ -100,24 +128,18 @@ impl<'a> Opts<'a> {
     }
 
     fn resolve_link(&self, path: &str) -> Option<String> {
-        match &self.link {
-            Some(f) => f(path),
-            None => None,
-        }
+        self.hooks.and_then(|h| h.link(path))
     }
 
     fn custom_highlight(&self, lang: &str, code: &str) -> Option<String> {
-        match &self.highlighter {
-            Some(f) => f(lang, code),
-            None => None,
-        }
+        self.hooks.and_then(|h| h.highlight(lang, code))
     }
 }
 
 /// A code block of the documentation: its info string (language and
 /// attributes), its lines as written (hidden ones too) and the line it
 /// starts on (0-based, in the documentation).
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeBlock {
     pub info: String,
     pub code: String,
@@ -140,7 +162,10 @@ fn escape(s: &str) -> String {
 
 /// The code blocks of src (fenced and indented), in order.
 pub fn code_blocks(src: &str) -> Vec<CodeBlock> {
-    let lines: Vec<&str> = src.split('\n').collect();
+    let lines: Vec<&str> = src
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
     let mut out: Vec<CodeBlock> = Vec::new();
     let mut i = 0;
     let mut in_para = false;
@@ -488,7 +513,8 @@ fn take_refs(src: &str) -> (Vec<String>, HashMap<String, (String, String)>) {
     let mut refs: HashMap<String, (String, String)> = HashMap::new();
     let mut fence: Option<(u8, usize)> = None;
     let mut prev_blank = true;
-    for l in src.split('\n') {
+    for raw in src.split('\n') {
+        let l = raw.strip_suffix('\r').unwrap_or(raw);
         match fence {
             Some((c, n)) => {
                 if fence_close(l, c, n) {
@@ -541,7 +567,10 @@ fn ref_def(t: &str) -> Option<(String, String, String)> {
         .trim_start_matches('<')
         .trim_end_matches('>')
         .to_string();
-    let title = if after.len() >= 2 && (after.starts_with('"') || after.starts_with('\'')) {
+    let title = if after.len() >= 2
+        && ((after.starts_with('"') && after.ends_with('"'))
+            || (after.starts_with('\'') && after.ends_with('\'')))
+    {
         after[1..after.len() - 1].to_string()
     } else {
         String::new()
@@ -693,12 +722,15 @@ impl<'a, 'b> Renderer<'a, 'b> {
                     // (The marker's line: what follows the marker.)
                     let mut item: Vec<String> = Vec::new();
                     let t = l.trim_start();
-                    let skip = col - indent_of(l);
-                    item.push(if t.len() >= skip {
-                        t[skip..].to_string()
+                    let marker_bytes = if ordered {
+                        t.find(|ch: char| ch == '.' || ch == ')')
+                            .map_or(t.len(), |k| k + 1)
                     } else {
-                        String::new()
-                    });
+                        1.min(t.len())
+                    };
+                    let after_marker = &t[marker_bytes..];
+                    let pad = col.saturating_sub(indent_of(l) + marker_bytes);
+                    item.push(strip_indent(after_marker, pad));
                     i += 1;
                     // Its lines: indented to col, or lazy paragraph lines.
                     loop {
@@ -939,7 +971,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
         let mut close = 0;
         while j < b.len() {
             let c = b[j];
-            if c == b'\\' {
+            if c == b'\\' && j + 1 < b.len() && is_punct(b[j + 1]) {
                 j += 2;
                 continue;
             }
@@ -1085,7 +1117,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
                     }
                 }
             }
-            if b[j] == b'\\' {
+            if b[j] == b'\\' && j + 1 < b.len() && is_punct(b[j + 1]) {
                 j += 2;
                 continue;
             }
@@ -1166,7 +1198,7 @@ fn matching_paren(b: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0;
     let mut i = open;
     while i < b.len() {
-        if b[i] == b'\\' {
+        if b[i] == b'\\' && i + 1 < b.len() && is_punct(b[i + 1]) {
             i += 2;
             continue;
         }
@@ -1399,17 +1431,33 @@ fn highlight_lang(lang: &str, code: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn link(s: &str) -> Option<String> {
-        match s {
-            "Vec" => Some("std/vec/struct.Vec.html".to_string()),
-            "Vec::new" => Some("std/vec/struct.Vec.html#method.new".to_string()),
-            "crate::a::B" => Some("me/a/struct.B.html".to_string()),
-            _ => None,
+    struct TestHooks;
+
+    impl Hooks for TestHooks {
+        fn link(&self, s: &str) -> Option<String> {
+            match s {
+                "Vec" => Some("std/vec/struct.Vec.html".to_string()),
+                "Vec::new" => Some("std/vec/struct.Vec.html#method.new".to_string()),
+                "crate::a::B" => Some("me/a/struct.B.html".to_string()),
+                _ => None,
+            }
+        }
+    }
+
+    struct CustomHighlighter;
+
+    impl Hooks for CustomHighlighter {
+        fn highlight(&self, lang: &str, code: &str) -> Option<String> {
+            if lang == "custom" {
+                Some(format!("<b>{}</b>", escape(code)))
+            } else {
+                None
+            }
         }
     }
 
     fn md(s: &str) -> String {
-        Opts::new().link(link).to_html(s)
+        Opts::new().hooks(&TestHooks).to_html(s)
     }
 
     #[test]
@@ -1450,7 +1498,7 @@ mod tests {
 
     #[test]
     fn summaries_and_blocks() {
-        let o = Opts::new().link(link);
+        let o = Opts::new().hooks(&TestHooks);
         assert_eq!(o.summary("First *line*\ngoes on.\n\nSecond."), "First <em>line</em>\ngoes on.".to_string());
         assert_eq!(Opts::new().to_html("# Hi\n"), "<h1 id=\"hi\"><a class=\"anchor\" href=\"#hi\">§</a>Hi</h1>\n".to_string());
         assert_eq!(Opts::new().heading_shift(1).to_html("# Hi\n"), "<h2 id=\"hi\"><a class=\"anchor\" href=\"#hi\">§</a>Hi</h2>\n".to_string());
@@ -1466,6 +1514,34 @@ mod tests {
                 && is_fero("rust,should_panic")
                 && !is_fero("text")
                 && !is_fero("toml"));
+    }
+
+    #[test]
+    fn utf8_and_crlf_edge_cases() {
+        // CRLF line endings everywhere (headings, fences, code_blocks)
+        let crlf = "# Title\r\n\r\n```toml\r\na = \"1\"\r\n```\r\n";
+        let html = Opts::new().to_html(crlf);
+        assert!(html.contains("<h1 id=\"title\">"));
+        assert!(html.contains("<pre class=\"lang-toml\"><code>"));
+        assert!(!html.contains('\r'));
+        let bs = code_blocks(crlf);
+        assert_eq!(bs.len(), 1);
+        assert_eq!(bs[0].info.as_str(), "toml");
+        assert_eq!(bs[0].code.as_str(), "a = \"1\"");
+
+        // Tab after list marker before multi-byte UTF-8 text
+        let list_html = Opts::new().to_html("-\t中文列表项\n1.\t第二项\n");
+        assert!(list_html.contains("<li>中文列表项</li>"));
+        assert!(list_html.contains("<li>第二项</li>"));
+
+        // Backslash before multi-byte UTF-8 inside brackets / emphasis / parens
+        let esc_html = Opts::new().to_html("[\\中文](https://example.com) *\\中文*");
+        assert!(esc_html.contains("href=\"https://example.com\""));
+        assert!(esc_html.contains("<em>\\中文</em>"));
+
+        // Unclosed quote ending with multi-byte UTF-8 in ref definition
+        let ref_html = Opts::new().to_html("[a]\n\n[a]: https://example.com \"中文\n");
+        assert!(ref_html.contains("href=\"https://example.com\""));
     }
 
     #[test]
@@ -1492,15 +1568,9 @@ mod tests {
         assert!(toml_html.contains("<pre class=\"lang-toml\"><code>"));
         assert!(toml_html.contains("<span class=\"string\">&quot;0.2&quot;</span>"));
 
-        // Custom highlighter via builder
+        // Custom highlighter via zero-allocation Hooks trait
         let custom_html = Opts::new()
-            .highlighter(|lang: &str, code: &str| {
-                if lang == "custom" {
-                    Some(format!("<b>{}</b>", escape(code)))
-                } else {
-                    None
-                }
-            })
+            .hooks(&CustomHighlighter)
             .to_html("```custom\nhi\n```");
         assert_eq!(
             custom_html,

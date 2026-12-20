@@ -1,6 +1,6 @@
 use std::bench::{Bencher, black_box};
 
-use markdown::{Opts, code_blocks};
+use markdown::{Hooks, Opts, code_blocks};
 
 fn small_doc() -> &'static str {
     r#"# Fero Benchmark Guide
@@ -68,16 +68,22 @@ fn bench_to_html_small(b: &mut Bencher) {
     });
 }
 
-#[bench]
-fn bench_to_html_medium(b: &mut Bencher) {
-    let src = medium_doc(20);
-    let opts = Opts::new().heading_shift(1).link(|s: &str| {
+struct BenchHooks;
+
+impl Hooks for BenchHooks {
+    fn link(&self, s: &str) -> Option<String> {
         if s == "Bencher::iter" {
             Some("struct.Bencher.html#method.iter".to_string())
         } else {
             None
         }
-    });
+    }
+}
+
+#[bench]
+fn bench_to_html_medium(b: &mut Bencher) {
+    let src = medium_doc(20);
+    let opts = Opts::new().heading_shift(1).hooks(&BenchHooks);
     b.set_bytes(src.len() as u64);
     b.iter(|| {
         let html = opts.to_html(black_box(src.as_str()));
