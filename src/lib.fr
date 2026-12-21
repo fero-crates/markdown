@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! Markdown to HTML for documentation (CommonMark blocks and inlines,
 //! tables, strikethrough, intra-doc links, and multi-language syntax
 //! highlighting powered by `syntax`).
@@ -141,8 +142,11 @@ impl<'a> Opts<'a> {
 /// starts on (0-based, in the documentation).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeBlock {
+    /// The fence info string (language and attributes), or empty for indented blocks.
     pub info: String,
+    /// The lines of the code block as written, including hidden lines.
     pub code: String,
+    /// The 0-based starting line number of the block in the documentation source.
     pub line: usize,
 }
 
