@@ -137,9 +137,9 @@ impl<'a> Opts<'a> {
     }
 }
 
-/// A code block of the documentation: its info string (language and
-/// attributes), its lines as written (hidden ones too) and the line it
-/// starts on (0-based, in the documentation).
+/// A code block extracted from Markdown source: its info string (language and
+/// attributes), its lines as written (including hidden lines), and the 0-based
+/// starting line number in the source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeBlock {
     /// The fence info string (language and attributes), or empty for indented blocks.
@@ -148,6 +148,74 @@ pub struct CodeBlock {
     pub code: String,
     /// The 0-based starting line number of the block in the documentation source.
     pub line: usize,
+}
+
+impl CodeBlock {
+    /// Extracts all fenced and indented code blocks from Markdown `src`, in
+    /// order of appearance.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use markdown::CodeBlock;
+    ///
+    /// let doc = "Example:\n\n```fero\nlet x = 1;\n```\n";
+    /// let blocks = CodeBlock::extract(doc);
+    /// assert_eq!(blocks.len(), 1);
+    /// assert_eq!(blocks[0].info.as_str(), "fero");
+    /// assert_eq!(blocks[0].code.as_str(), "let x = 1;");
+    /// assert_eq!(blocks[0].line, 3);
+    /// ```
+    pub fn extract(src: &str) -> Vec<CodeBlock> {
+        let lines: Vec<&str> = src
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .collect();
+        let mut out: Vec<CodeBlock> = Vec::new();
+        let mut i = 0;
+        let mut in_para = false;
+        while i < lines.len() {
+            let l = lines[i];
+            if let Some((fc, n, indent, info)) = fence_open(l) {
+                let start = i;
+                let mut code: Vec<String> = Vec::new();
+                i += 1;
+                while i < lines.len() && !fence_close(lines[i], fc, n) {
+                    code.push(strip_indent(lines[i], indent));
+                    i += 1;
+                }
+                out.push(CodeBlock {
+                    info,
+                    code: code.join("\n"),
+                    line: start + 1,
+                });
+                i += 1;
+                in_para = false;
+                continue;
+            }
+            if !in_para && indent_of(l) >= 4 && !l.trim().is_empty() {
+                let start = i;
+                let mut code: Vec<String> = Vec::new();
+                while i < lines.len() && (indent_of(lines[i]) >= 4 || lines[i].trim().is_empty()) {
+                    code.push(strip_indent(lines[i], 4));
+                    i += 1;
+                }
+                while !code.is_empty() && code[code.len() - 1].trim().is_empty() {
+                    code.pop();
+                }
+                out.push(CodeBlock {
+                    info: String::new(),
+                    code: code.join("\n"),
+                    line: start,
+                });
+                in_para = false;
+                continue;
+            }
+            in_para = !l.trim().is_empty();
+            i += 1;
+        }
+        out
+    }
 }
 
 fn escape(s: &str) -> String {
@@ -160,58 +228,6 @@ fn escape(s: &str) -> String {
             '"' => out.push_str("&quot;"),
             _ => out.push(c),
         }
-    }
-    out
-}
-
-/// The code blocks of src (fenced and indented), in order.
-pub fn code_blocks(src: &str) -> Vec<CodeBlock> {
-    let lines: Vec<&str> = src
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-    let mut out: Vec<CodeBlock> = Vec::new();
-    let mut i = 0;
-    let mut in_para = false;
-    while i < lines.len() {
-        let l = lines[i];
-        if let Some((fc, n, indent, info)) = fence_open(l) {
-            let start = i;
-            let mut code: Vec<String> = Vec::new();
-            i += 1;
-            while i < lines.len() && !fence_close(lines[i], fc, n) {
-                code.push(strip_indent(lines[i], indent));
-                i += 1;
-            }
-            out.push(CodeBlock {
-                info,
-                code: code.join("\n"),
-                line: start + 1,
-            });
-            i += 1;
-            in_para = false;
-            continue;
-        }
-        if !in_para && indent_of(l) >= 4 && !l.trim().is_empty() {
-            let start = i;
-            let mut code: Vec<String> = Vec::new();
-            while i < lines.len() && (indent_of(lines[i]) >= 4 || lines[i].trim().is_empty()) {
-                code.push(strip_indent(lines[i], 4));
-                i += 1;
-            }
-            while !code.is_empty() && code[code.len() - 1].trim().is_empty() {
-                code.pop();
-            }
-            out.push(CodeBlock {
-                info: String::new(),
-                code: code.join("\n"),
-                line: start,
-            });
-            in_para = false;
-            continue;
-        }
-        in_para = !l.trim().is_empty();
-        i += 1;
     }
     out
 }
@@ -1506,8 +1522,9 @@ mod tests {
         assert_eq!(o.summary("First *line*\ngoes on.\n\nSecond."), "First <em>line</em>\ngoes on.".to_string());
         assert_eq!(Opts::new().to_html("# Hi\n"), "<h1 id=\"hi\"><a class=\"anchor\" href=\"#hi\">§</a>Hi</h1>\n".to_string());
         assert_eq!(Opts::new().heading_shift(1).to_html("# Hi\n"), "<h2 id=\"hi\"><a class=\"anchor\" href=\"#hi\">§</a>Hi</h2>\n".to_string());
-        let bs =
-            code_blocks("Text\n\n```\nlet x = 1;\n```\n\n```text\nno\n```\n\n    indented();\n");
+        let bs = CodeBlock::extract(
+            "Text\n\n```\nlet x = 1;\n```\n\n```text\nno\n```\n\n    indented();\n",
+        );
         assert_eq!(bs.len(), 3);
         assert_eq!(bs[0].code.as_str(), "let x = 1;");
         assert_eq!(bs[0].line, 3);
@@ -1522,13 +1539,13 @@ mod tests {
 
     #[test]
     fn utf8_and_crlf_edge_cases() {
-        // CRLF line endings everywhere (headings, fences, code_blocks)
+        // CRLF line endings everywhere (headings, fences, CodeBlock::extract)
         let crlf = "# Title\r\n\r\n```toml\r\na = \"1\"\r\n```\r\n";
         let html = Opts::new().to_html(crlf);
         assert!(html.contains("<h1 id=\"title\">"));
         assert!(html.contains("<pre class=\"lang-toml\"><code>"));
         assert!(!html.contains('\r'));
-        let bs = code_blocks(crlf);
+        let bs = CodeBlock::extract(crlf);
         assert_eq!(bs.len(), 1);
         assert_eq!(bs[0].info.as_str(), "toml");
         assert_eq!(bs[0].code.as_str(), "a = \"1\"");

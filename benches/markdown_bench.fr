@@ -1,6 +1,6 @@
 use std::bench::{Bencher, black_box};
 
-use markdown::{Hooks, Opts, code_blocks};
+use markdown::{CodeBlock, Hooks, Opts};
 
 fn small_doc() -> &'static str {
     r#"# Fero Benchmark Guide
@@ -96,7 +96,7 @@ fn bench_code_blocks_medium(b: &mut Bencher) {
     let src = medium_doc(20);
     b.set_bytes(src.len() as u64);
     b.iter(|| {
-        let blocks = code_blocks(black_box(src.as_str()));
+        let blocks = CodeBlock::extract(black_box(src.as_str()));
         black_box(blocks.len())
     });
 }
