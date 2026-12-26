@@ -1,0 +1,181 @@
+//! Code block rendering and optional built-in syntax highlighting.
+
+#[cfg(feature = "syntax")]
+use std::sync::OnceLock;
+
+#[cfg(feature = "syntax")]
+use syntax::{HighlightKind, LineState, SyntaxSet, Token};
+
+use crate::{Opts, escape};
+
+/// Returns whether a code fence info string denotes Fero/Rust doctest code.
+pub(crate) fn is_fero(info: &str) -> bool {
+    let lang = info
+        .split(|c: char| -> bool { c == ',' || c == ' ' })
+        .next()
+        .unwrap_or("")
+        .trim();
+    lang == ""
+        || lang == "fero"
+        || lang == "rust"
+        || lang == "ignore"
+        || lang == "no_run"
+        || lang == "should_panic"
+        || lang == "compile_fail"
+        || lang == "edition2021"
+        || lang.starts_with("ignore-")
+}
+
+fn first_info_token(info: &str) -> &str {
+    info.split(|c: char| -> bool { c == ',' || c == ' ' })
+        .next()
+        .unwrap_or("")
+        .trim()
+}
+
+pub(crate) fn code_block(info: &str, code: &str, opts: &Opts<'_>) -> String {
+    if is_fero(info) {
+        // (Lines starting with "# " are compiled in doctests, not shown.)
+        let mut shown: Vec<&str> = Vec::new();
+        for l in code.split('\n') {
+            let t = l.trim_start();
+            if t == "#" || t.starts_with("# ") {
+                continue;
+            }
+            shown.push(if t.starts_with("##") {
+                &l[l.find('#').unwrap() + 1..]
+            } else {
+                l
+            });
+        }
+        let body_src = shown.join("\n");
+        let lang = first_info_token(info);
+        let hl_lang = if lang == "rust" { "rust" } else { "fero" };
+        let html = opts
+            .custom_highlight(hl_lang, body_src.as_str())
+            .or_else(|| highlight_lang(hl_lang, body_src.as_str()))
+            .unwrap_or_else(|| escape(body_src.as_str()));
+        let mut cls = "fero".to_string();
+        if info.contains("ignore") {
+            cls.push_str(" ignore");
+        }
+        if info.contains("should_panic") {
+            cls.push_str(" should-panic");
+        }
+        if info.contains("compile_fail") {
+            cls.push_str(" compile-fail");
+        }
+        return format!("<pre class=\"{}\"><code>{}</code></pre>\n", cls, html);
+    }
+
+    let lang = first_info_token(info);
+    if !lang.is_empty() && lang != "text" && lang != "plain" && lang != "txt" {
+        if let Some(html) = opts
+            .custom_highlight(lang, code)
+            .or_else(|| highlight_lang(lang, code))
+        {
+            return format!(
+                "<pre class=\"lang-{}\"><code>{}</code></pre>\n",
+                escape(lang),
+                html
+            );
+        }
+    }
+    format!("<pre><code>{}</code></pre>\n", escape(code))
+}
+
+#[cfg(feature = "syntax")]
+static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+
+#[cfg(feature = "syntax")]
+fn syntax_set() -> &'static SyntaxSet {
+    SYNTAX_SET.get_or_init(SyntaxSet::builtin)
+}
+
+#[cfg(feature = "syntax")]
+fn highlight_class(kind: HighlightKind) -> Option<&'static str> {
+    match kind {
+        HighlightKind::Plain
+        | HighlightKind::Variable
+        | HighlightKind::Parameter
+        | HighlightKind::Operator
+        | HighlightKind::Punctuation
+        | HighlightKind::Bracket => None,
+        HighlightKind::Comment => Some("comment"),
+        HighlightKind::DocComment => Some("doccomment"),
+        HighlightKind::String | HighlightKind::Code => Some("string"),
+        HighlightKind::Escape => Some("escape"),
+        HighlightKind::Number => Some("number"),
+        HighlightKind::Keyword => Some("kw"),
+        HighlightKind::KeywordControl => Some("kw-2"),
+        HighlightKind::Type => Some("type"),
+        HighlightKind::Function | HighlightKind::Method => Some("fn"),
+        HighlightKind::Property => Some("prop"),
+        HighlightKind::Constant => Some("constant"),
+        HighlightKind::Macro => Some("macro"),
+        HighlightKind::Attribute => Some("attr"),
+        HighlightKind::Tag => Some("tag"),
+        HighlightKind::Label => Some("lifetime"),
+        HighlightKind::Namespace => Some("mod"),
+        HighlightKind::Heading => Some("heading"),
+        HighlightKind::Emphasis => Some("emphasis"),
+        HighlightKind::Strong => Some("strong"),
+        HighlightKind::Link => Some("link"),
+        HighlightKind::DiffAdd => Some("diff-add"),
+        HighlightKind::DiffDelete => Some("diff-del"),
+    }
+}
+
+#[cfg(feature = "syntax")]
+fn render_tokens_html(line: &str, tokens: &[Token], out: &mut String) {
+    let mut pos = 0usize;
+    for tok in tokens.iter() {
+        let start = tok.start.min(line.len());
+        let end = tok.end.min(line.len());
+        if start > pos {
+            out.push_str(escape(&line[pos..start]).as_str());
+        }
+        if end > start {
+            let slice = &line[start..end];
+            match highlight_class(tok.kind) {
+                Some(cls) => {
+                    let _ = std::fmt::write(
+                        out,
+                        format_args!("<span class=\"{}\">{}</span>", cls, escape(slice)),
+                    );
+                }
+                None => out.push_str(escape(slice).as_str()),
+            }
+            pos = end;
+        }
+    }
+    if pos < line.len() {
+        out.push_str(escape(&line[pos..]).as_str());
+    }
+}
+
+#[cfg(feature = "syntax")]
+pub(crate) fn highlight_lang(lang: &str, code: &str) -> Option<String> {
+    let set = syntax_set();
+    let grammar = set
+        .find_by_name(lang)
+        .or_else(|| set.find_by_extension(lang))?;
+    let hl = set.highlighter(grammar);
+    let mut out = String::with_capacity(code.len() * 2);
+    let mut state = LineState::root();
+    for (idx, raw_line) in code.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let (tokens, next) = hl.highlight_line(&state, line);
+        render_tokens_html(line, tokens.as_slice(), &mut out);
+        state = next;
+    }
+    Some(out)
+}
+
+#[cfg(not(feature = "syntax"))]
+pub(crate) fn highlight_lang(_lang: &str, _code: &str) -> Option<String> {
+    None
+}

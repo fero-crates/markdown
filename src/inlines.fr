@@ -1,0 +1,406 @@
+//! Inline Markdown parsing and rendering (emphasis, code spans, links,
+//! images, autolinks, and intra-doc paths).
+
+use crate::{blocks::Renderer, escape};
+
+impl<'a, 'b> Renderer<'a, 'b> {
+    pub(crate) fn inlines(&mut self, s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = String::with_capacity(s.len() + 16);
+        let mut i = 0;
+        let mut text_start = 0;
+        while i < b.len() {
+            let c = b[i];
+            if c == b'\\' && i + 1 < b.len() {
+                if b[i + 1] == b'\n' {
+                    out.push_str(escape(&s[text_start..i]).as_str());
+                    out.push_str("<br>\n");
+                    i += 2;
+                    text_start = i;
+                    continue;
+                }
+                if is_punct(b[i + 1]) {
+                    out.push_str(escape(&s[text_start..i]).as_str());
+                    out.push_str(escape(&s[i + 1..i + 2]).as_str());
+                    i += 2;
+                    text_start = i;
+                    continue;
+                }
+            }
+            if c == b'\n' {
+                // (Two spaces before the end of a line: a hard break.)
+                let seg = &s[text_start..i];
+                if seg.ends_with("  ") {
+                    out.push_str(escape(seg.trim_end()).as_str());
+                    out.push_str("<br>\n");
+                } else {
+                    out.push_str(escape(seg.trim_end_matches(' ')).as_str());
+                    out.push('\n');
+                }
+                i += 1;
+                text_start = i;
+                continue;
+            }
+            if c == b'`' {
+                let mut n = 0;
+                while i + n < b.len() && b[i + n] == b'`' {
+                    n += 1;
+                }
+                if let Some(end) = find_backticks(b, i + n, n) {
+                    out.push_str(escape(&s[text_start..i]).as_str());
+                    out.push_str("<code>");
+                    out.push_str(escape(code_span(&s[i + n..end]).as_str()).as_str());
+                    out.push_str("</code>");
+                    i = end + n;
+                    text_start = i;
+                    continue;
+                }
+                i += n;
+                continue;
+            }
+            if c == b'<' {
+                if let Some(end) = s[i..].find('>') {
+                    let inner = &s[i + 1..i + end];
+                    let is_url = (inner.starts_with("http://")
+                        || inner.starts_with("https://")
+                        || inner.starts_with("mailto:"))
+                        && !inner.contains(' ');
+                    let is_mail =
+                        !inner.contains(' ') && inner.contains('@') && !inner.contains(':');
+                    if is_url || is_mail {
+                        out.push_str(escape(&s[text_start..i]).as_str());
+                        let href = if is_mail {
+                            format!("mailto:{}", inner)
+                        } else {
+                            inner.to_string()
+                        };
+                        let _ = std::fmt::write(
+                            &mut out,
+                            format_args!(
+                                "<a href=\"{}\">{}</a>",
+                                escape(href.as_str()),
+                                escape(inner)
+                            ),
+                        );
+                        i = i + end + 1;
+                        text_start = i;
+                        continue;
+                    }
+                }
+            }
+            if c == b'[' || (c == b'!' && i + 1 < b.len() && b[i + 1] == b'[') {
+                let img = c == b'!';
+                let open = if img { i + 1 } else { i };
+                if let Some((html, next)) = self.link(s, open, img) {
+                    out.push_str(escape(&s[text_start..i]).as_str());
+                    out.push_str(html.as_str());
+                    i = next;
+                    text_start = i;
+                    continue;
+                }
+            }
+            if c == b'*' || c == b'_' || c == b'~' {
+                if let Some((html, next)) = self.emphasis(s, i) {
+                    out.push_str(escape(&s[text_start..i]).as_str());
+                    out.push_str(html.as_str());
+                    i = next;
+                    text_start = i;
+                    continue;
+                }
+                let mut n = 0;
+                while i + n < b.len() && b[i + n] == c {
+                    n += 1;
+                }
+                i += n;
+                continue;
+            }
+            i += 1;
+        }
+        out.push_str(escape(&s[text_start..]).as_str());
+        out
+    }
+
+    // A link or image whose [ is at s[open]: its HTML and the index after it.
+    fn link(&mut self, s: &str, open: usize, img: bool) -> Option<(String, usize)> {
+        let b = s.as_bytes();
+        // The matching ] (code spans and escapes skipped).
+        let mut depth = 0;
+        let mut j = open;
+        let mut close = 0;
+        while j < b.len() {
+            let c = b[j];
+            if c == b'\\' && j + 1 < b.len() && is_punct(b[j + 1]) {
+                j += 2;
+                continue;
+            }
+            if c == b'`' {
+                let mut n = 0;
+                while j + n < b.len() && b[j + n] == b'`' {
+                    n += 1;
+                }
+                match find_backticks(b, j + n, n) {
+                    Some(e) => {
+                        j = e + n;
+                        continue;
+                    }
+                    None => {
+                        j += n;
+                        continue;
+                    }
+                }
+            }
+            if c == b'[' {
+                depth += 1;
+            }
+            if c == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    close = j;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if close == 0 {
+            return None;
+        }
+        let text = &s[open + 1..close];
+        let after = close + 1;
+        // [text](url "title")
+        if after < b.len() && b[after] == b'(' {
+            if let Some(end) = matching_paren(b, after) {
+                let inner = s[after + 1..end].trim();
+                let (url, title) = inner.find(" \"").map_or((inner, ""), |k| {
+                    (inner[..k].trim(), inner[k + 2..].trim_end_matches('"'))
+                });
+                let url = url.trim_start_matches('<').trim_end_matches('>');
+                // (A path as the URL: an intra-doc link; naming nothing,
+                // the text alone.)
+                let href = if is_doc_path(url) && !img {
+                    match self.o.resolve_link(url) {
+                        Some(u) => u,
+                        None => return Some((self.inlines(text), end + 1)),
+                    }
+                } else {
+                    url.to_string()
+                };
+                return Some((self.anchor(text, href.as_str(), title, img), end + 1));
+            }
+        }
+        // [text][label], [label][], [label]
+        let mut label = text.to_string();
+        let mut next = after;
+        if after < b.len() && b[after] == b'[' {
+            if let Some(e) = s[after..].find(']') {
+                let l2 = &s[after + 1..after + e];
+                if !l2.is_empty() {
+                    label = l2.to_string();
+                }
+                next = after + e + 1;
+            }
+        }
+        let found = self.refs.get(&label.to_lowercase()).cloned();
+        if let Some((url, title)) = found {
+            let href = if is_doc_path(url.as_str()) {
+                match self.o.resolve_link(url.as_str()) {
+                    Some(u) => u,
+                    None => url.clone(),
+                }
+            } else {
+                url
+            };
+            return Some((self.anchor(text, href.as_str(), title.as_str(), img), next));
+        }
+        if img {
+            return None;
+        }
+        // An intra-doc link: [`Name`], [Name], [`a::b`].
+        let target = label.trim_matches('`').trim().to_string();
+        if !is_doc_path(target.as_str()) {
+            return None;
+        }
+        self.o
+            .resolve_link(target.as_str())
+            .map(|u| (self.anchor(text, u.as_str(), "", false), next))
+    }
+
+    fn anchor(&mut self, text: &str, href: &str, title: &str, img: bool) -> String {
+        if img {
+            return format!("<img src=\"{}\" alt=\"{}\">", escape(href), escape(text));
+        }
+        let t = if !title.is_empty() {
+            format!(" title=\"{}\"", escape(title))
+        } else {
+            String::new()
+        };
+        format!("<a href=\"{}\"{}>{}</a>", escape(href), t, self.inlines(text))
+    }
+
+    // Emphasis, strong or strikethrough opening at s[i].
+    fn emphasis(&mut self, s: &str, i: usize) -> Option<(String, usize)> {
+        let b = s.as_bytes();
+        let c = b[i];
+        let mut n = 0;
+        while i + n < b.len() && b[i + n] == c {
+            n += 1;
+        }
+        if c == b'~' && n != 2 {
+            return None;
+        }
+        let n = if n > 3 { 3 } else { n };
+        let open_end = i + n;
+        // Left-flanking: not followed by whitespace; _ not inside a word.
+        if open_end >= b.len() || is_space(b[open_end]) {
+            return None;
+        }
+        if c == b'_' && i > 0 && is_alnum(b[i - 1]) {
+            return None;
+        }
+        // The closing run: the same n, right-flanking.
+        let mut j = open_end;
+        while j < b.len() {
+            if b[j] == b'`' {
+                let mut k = 0;
+                while j + k < b.len() && b[j + k] == b'`' {
+                    k += 1;
+                }
+                match find_backticks(b, j + k, k) {
+                    Some(e) => {
+                        j = e + k;
+                        continue;
+                    }
+                    None => {
+                        j += k;
+                        continue;
+                    }
+                }
+            }
+            if b[j] == b'\\' && j + 1 < b.len() && is_punct(b[j + 1]) {
+                j += 2;
+                continue;
+            }
+            if b[j] == c {
+                let mut m = 0;
+                while j + m < b.len() && b[j + m] == c {
+                    m += 1;
+                }
+                let ok = m >= n
+                    && !is_space(b[j - 1])
+                    && !(c == b'_' && j + m < b.len() && is_alnum(b[j + m]));
+                if ok {
+                    let inner = &s[open_end..j];
+                    let html = self.inlines(inner);
+                    let wrapped = if c == b'~' {
+                        format!("<del>{}</del>", html)
+                    } else if n == 1 {
+                        format!("<em>{}</em>", html)
+                    } else if n == 2 {
+                        format!("<strong>{}</strong>", html)
+                    } else {
+                        format!("<em><strong>{}</strong></em>", html)
+                    };
+                    return Some((wrapped, j + n));
+                }
+                j += m;
+                continue;
+            }
+            j += 1;
+        }
+        None
+    }
+}
+
+fn is_space(c: u8) -> bool {
+    c == b' ' || c == b'\n' || c == b'\t'
+}
+
+fn is_alnum(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9')
+}
+
+fn is_punct(c: u8) -> bool {
+    (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+}
+
+// The start of the next run of exactly n backticks from b[i].
+fn find_backticks(b: &[u8], from: usize, n: usize) -> Option<usize> {
+    let mut i = from;
+    while i < b.len() {
+        if b[i] == b'`' {
+            let mut m = 0;
+            while i + m < b.len() && b[i + m] == b'`' {
+                m += 1;
+            }
+            if m == n {
+                return Some(i);
+            }
+            i += m;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+// A code span's text: line ends as spaces, one space stripped from both
+// ends when both have one.
+fn code_span(s: &str) -> String {
+    let t = s.replace("\n", " ");
+    if t.len() >= 2 && t.starts_with(' ') && t.ends_with(' ') && !t.trim().is_empty() {
+        return t[1..t.len() - 1].to_string();
+    }
+    t
+}
+
+fn matching_paren(b: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    let mut i = open;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() && is_punct(b[i + 1]) {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'(' {
+            depth += 1;
+        }
+        if b[i] == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        if b[i] == b'\n' && depth > 0 && i + 1 < b.len() && b[i + 1] == b'\n' {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+// Whether s looks like a path an intra-doc link names (Name, a::B,
+// Self::new, Vec::<T>::new, fn@name), not a URL.
+fn is_doc_path(s: &str) -> bool {
+    // (path#fragment: a part of the page.)
+    let s = match s.find('#') {
+        Some(k) if k > 0 && !s[k + 1..].contains(' ') => &s[..k],
+        _ => s,
+    };
+    if s.is_empty() || s.contains('/') || s.contains(' ') || s.contains('.') && !s.contains("::") {
+        return false;
+    }
+    let t = s.find('@').map_or(s, |k| &s[k + 1..]);
+    let t = t.trim_end_matches("()").trim_end_matches('!');
+    if t.is_empty() {
+        return false;
+    }
+    for c in t.bytes() {
+        if !(is_alnum(c) || c == b'_' || c == b':' || c == b'<' || c == b'>' || c == b',') {
+            return false;
+        }
+    }
+    let first = t.as_bytes()[0];
+    first == b':'
+        || first == b'_'
+        || (first >= b'a' && first <= b'z')
+        || (first >= b'A' && first <= b'Z')
+}

@@ -40,7 +40,9 @@ jobs:
       - name: Check & Test
         run: |
           fero check --all-targets -D warnings
+          fero check --all-targets --no-default-features -D warnings
           fero test --check -D warnings
+          fero test --no-default-features --check -D warnings
 
       - name: Check docs
         run: fero doc --no-deps -D warnings

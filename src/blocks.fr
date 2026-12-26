@@ -1,0 +1,736 @@
+//! Block-level Markdown parsing, rendering, and code block extraction.
+
+use std::collections::HashMap;
+
+use crate::{CodeBlock, Opts, highlight::code_block};
+
+pub(crate) struct Renderer<'a, 'b> {
+    pub(crate) o: &'b Opts<'a>,
+    pub(crate) refs: HashMap<String, (String, String)>,
+}
+
+pub(crate) fn extract_code_blocks(src: &str) -> Vec<CodeBlock> {
+    let lines: Vec<&str> = src
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut out: Vec<CodeBlock> = Vec::new();
+    let mut i = 0;
+    let mut in_para = false;
+    while i < lines.len() {
+        let l = lines[i];
+        if let Some((fc, n, indent, info)) = fence_open(l) {
+            let start = i;
+            let mut code: Vec<String> = Vec::new();
+            i += 1;
+            while i < lines.len() && !fence_close(lines[i], fc, n) {
+                code.push(strip_indent(lines[i], indent));
+                i += 1;
+            }
+            out.push(CodeBlock {
+                info,
+                code: code.join("\n"),
+                line: start + 1,
+            });
+            i += 1;
+            in_para = false;
+            continue;
+        }
+        if !in_para && indent_of(l) >= 4 && !l.trim().is_empty() {
+            let start = i;
+            let mut code: Vec<String> = Vec::new();
+            while i < lines.len() && (indent_of(lines[i]) >= 4 || lines[i].trim().is_empty()) {
+                code.push(strip_indent(lines[i], 4));
+                i += 1;
+            }
+            while !code.is_empty() && code[code.len() - 1].trim().is_empty() {
+                code.pop();
+            }
+            out.push(CodeBlock {
+                info: String::new(),
+                code: code.join("\n"),
+                line: start,
+            });
+            in_para = false;
+            continue;
+        }
+        in_para = !l.trim().is_empty();
+        i += 1;
+    }
+    out
+}
+
+fn indent_of(l: &str) -> usize {
+    let mut n = 0;
+    for c in l.bytes() {
+        if c == b' ' {
+            n += 1;
+        } else if c == b'\t' {
+            n += 4 - n % 4;
+        } else {
+            break;
+        }
+    }
+    n
+}
+
+// l without up to n columns of leading spaces.
+fn strip_indent(l: &str, n: usize) -> String {
+    let b = l.as_bytes();
+    let mut i = 0;
+    let mut col = 0;
+    while i < b.len() && col < n {
+        if b[i] == b' ' {
+            col += 1;
+        } else if b[i] == b'\t' {
+            col += 4 - col % 4;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    l[i..].to_string()
+}
+
+// A fence's opening line: (its char, its length, its indent, the info).
+fn fence_open(l: &str) -> Option<(u8, usize, usize, String)> {
+    let ind = indent_of(l);
+    if ind > 3 {
+        return None;
+    }
+    let t = l.trim_start();
+    let b = t.as_bytes();
+    if b.len() < 3 || (b[0] != b'`' && b[0] != b'~') {
+        return None;
+    }
+    let c = b[0];
+    let mut n = 0;
+    while n < b.len() && b[n] == c {
+        n += 1;
+    }
+    if n < 3 {
+        return None;
+    }
+    let info = t[n..].trim().to_string();
+    if c == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((c, n, ind, info))
+}
+
+fn fence_close(l: &str, c: u8, n: usize) -> bool {
+    if indent_of(l) > 3 {
+        return false;
+    }
+    let t = l.trim();
+    let b = t.as_bytes();
+    if b.len() < n {
+        return false;
+    }
+    for x in b.iter() {
+        if *x != c {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_hr(l: &str) -> bool {
+    if indent_of(l) > 3 {
+        return false;
+    }
+    let t = l.trim();
+    let b = t.as_bytes();
+    if b.len() < 3 {
+        return false;
+    }
+    let c = b[0];
+    if c != b'-' && c != b'*' && c != b'_' {
+        return false;
+    }
+    let mut n = 0;
+    for x in b.iter() {
+        if *x == c {
+            n += 1;
+        } else if *x != b' ' && *x != b'\t' {
+            return false;
+        }
+    }
+    n >= 3
+}
+
+// An ATX heading: (level, text).
+fn heading(l: &str) -> Option<(usize, String)> {
+    if indent_of(l) > 3 {
+        return None;
+    }
+    let t = l.trim();
+    let b = t.as_bytes();
+    let mut n = 0;
+    while n < b.len() && b[n] == b'#' {
+        n += 1;
+    }
+    if n == 0 || n > 6 {
+        return None;
+    }
+    if n < b.len() && b[n] != b' ' && b[n] != b'\t' {
+        return None;
+    }
+    let mut text = t[n..].trim().to_string();
+    // (Closing #s.)
+    let tb = text.as_bytes().to_vec();
+    let mut e = tb.len();
+    while e > 0 && tb[e - 1] == b'#' {
+        e -= 1;
+    }
+    if e < tb.len() && (e == 0 || tb[e - 1] == b' ') {
+        text = text[..e].trim().to_string();
+    }
+    Some((n, text))
+}
+
+// A list item's marker: (ordered, the marker char ('-' or '.'), the start
+// number, the content's column).
+fn list_marker(l: &str) -> Option<(bool, u8, usize, usize)> {
+    let ind = indent_of(l);
+    if ind > 3 {
+        return None;
+    }
+    let t = l.trim_start();
+    let b = t.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    if b[0] == b'-' || b[0] == b'*' || b[0] == b'+' {
+        if b.len() == 1 {
+            return Some((false, b[0], 0, ind + 2));
+        }
+        if b[1] != b' ' && b[1] != b'\t' {
+            return None;
+        }
+        let sp = indent_of(&t[1..]);
+        let sp = if sp > 4 || t[1..].trim().is_empty() {
+            1
+        } else {
+            sp
+        };
+        return Some((false, b[0], 0, ind + 1 + sp));
+    }
+    let mut n = 0;
+    while n < b.len() && n < 9 && b[n] >= b'0' && b[n] <= b'9' {
+        n += 1;
+    }
+    if n == 0 || n >= b.len() || (b[n] != b'.' && b[n] != b')') {
+        return None;
+    }
+    let num = t[..n].parse::<usize>().unwrap_or(1);
+    if n + 1 == b.len() {
+        return Some((true, b[n], num, ind + n + 2));
+    }
+    if b[n + 1] != b' ' && b[n + 1] != b'\t' {
+        return None;
+    }
+    let sp = indent_of(&t[n + 1..]);
+    let sp = if sp > 4 || t[n + 1..].trim().is_empty() {
+        1
+    } else {
+        sp
+    };
+    Some((true, b[n], num, ind + n + 1 + sp))
+}
+
+// Whether a line with a recognized list marker has non-whitespace content
+// after the marker (independent of tab expansion column widths).
+fn list_item_has_content(l: &str, ordered: bool) -> bool {
+    let t = l.trim_start();
+    let marker_bytes = if ordered {
+        t.find(|ch: char| ch == '.' || ch == ')')
+            .map_or(t.len(), |k| k + 1)
+    } else {
+        1.min(t.len())
+    };
+    !t[marker_bytes..].trim().is_empty()
+}
+
+// A table's delimiter row: the columns' alignments.
+fn table_delims(l: &str) -> Option<Vec<u8>> {
+    let t = l.trim();
+    if !t.contains('-') {
+        return None;
+    }
+    let cells = split_row(t);
+    let mut out: Vec<u8> = Vec::new();
+    for c in cells.iter() {
+        let c = c.trim();
+        let b = c.as_bytes();
+        if b.is_empty() {
+            return None;
+        }
+        let left = b[0] == b':';
+        let right = b[b.len() - 1] == b':';
+        let inner =
+            &c[if left { 1 } else { 0 }..c.len() - if right && c.len() > 1 { 1 } else { 0 }];
+        if inner.is_empty() {
+            return None;
+        }
+        for x in inner.bytes() {
+            if x != b'-' {
+                return None;
+            }
+        }
+        out.push(if left && right {
+            b'c'
+        } else if right {
+            b'r'
+        } else if left {
+            b'l'
+        } else {
+            0
+        });
+    }
+    Some(out)
+}
+
+// The style attribute of column k's cells (al: the columns' alignments).
+fn align_style(al: &[u8], k: usize) -> String {
+    if k >= al.len() {
+        return String::new();
+    }
+    match al[k] {
+        b'l' => " style=\"text-align:left\"".to_string(),
+        b'r' => " style=\"text-align:right\"".to_string(),
+        b'c' => " style=\"text-align:center\"".to_string(),
+        _ => String::new(),
+    }
+}
+
+// A table row's cells (the outer pipes dropped, \| kept as |).
+fn split_row(l: &str) -> Vec<String> {
+    let mut t = l.trim();
+    if t.starts_with('|') {
+        t = &t[1..];
+    }
+    if t.ends_with('|') && !t.ends_with("\\|") {
+        t = &t[..t.len() - 1];
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let b = t.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    let mut in_code = false;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] == b'|' {
+            cur.push_str(&t[start..i]);
+            cur.push('|');
+            i += 2;
+            start = i;
+            continue;
+        }
+        if b[i] == b'`' {
+            in_code = !in_code;
+        }
+        if b[i] == b'|' && !in_code {
+            cur.push_str(&t[start..i]);
+            out.push(cur.trim().to_string());
+            cur = String::new();
+            i += 1;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    cur.push_str(&t[start..]);
+    out.push(cur.trim().to_string());
+    out
+}
+
+// Whether line l starts a block that ends a paragraph.
+fn interrupts(l: &str) -> bool {
+    if fence_open(l).is_some() || heading(l).is_some() || is_hr(l) {
+        return true;
+    }
+    if indent_of(l) <= 3 && l.trim_start().starts_with('>') {
+        return true;
+    }
+    match list_marker(l) {
+        // (An ordered list interrupts a paragraph only from 1, and no list
+        // with an empty item.)
+        Some((ordered, _, num, _)) => list_item_has_content(l, ordered) && (!ordered || num == 1),
+        None => false,
+    }
+}
+
+// The lines of src without its link reference definitions, and those.
+pub(crate) fn take_refs(src: &str) -> (Vec<String>, HashMap<String, (String, String)>) {
+    let mut out: Vec<String> = Vec::new();
+    let mut refs: HashMap<String, (String, String)> = HashMap::new();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut prev_blank = true;
+    for raw in src.split('\n') {
+        let l = raw.strip_suffix('\r').unwrap_or(raw);
+        match fence {
+            Some((c, n)) => {
+                if fence_close(l, c, n) {
+                    fence = None;
+                }
+                out.push(l.to_string());
+                continue;
+            }
+            None => {}
+        }
+        if let Some((c, n, _, _)) = fence_open(l) {
+            fence = Some((c, n));
+            out.push(l.to_string());
+            prev_blank = false;
+            continue;
+        }
+        if prev_blank && indent_of(l) <= 3 {
+            if let Some((label, url, title)) = ref_def(l.trim()) {
+                let key = label.to_lowercase();
+                if !refs.contains_key(&key) {
+                    refs.insert(key, (url, title));
+                }
+                continue;
+            }
+        }
+        prev_blank = l.trim().is_empty();
+        out.push(l.to_string());
+    }
+    (out, refs)
+}
+
+// [label]: url "title"
+fn ref_def(t: &str) -> Option<(String, String, String)> {
+    if !t.starts_with('[') {
+        return None;
+    }
+    let close = t.find("]:")?;
+    let label = t[1..close].trim().to_string();
+    if label.is_empty() {
+        return None;
+    }
+    let rest = t[close + 2..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let (url, after) = rest
+        .find(' ')
+        .map_or((rest, ""), |k| (&rest[..k], rest[k..].trim()));
+    let url = url
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .to_string();
+    let title = if after.len() >= 2
+        && ((after.starts_with('"') && after.ends_with('"'))
+            || (after.starts_with('\'') && after.ends_with('\'')))
+    {
+        after[1..after.len() - 1].to_string()
+    } else {
+        String::new()
+    };
+    Some((label, url, title))
+}
+
+// An id for a heading's text.
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in s.to_lowercase().chars() {
+        if c.is_alphanumeric() || c == '_' {
+            out.push(c);
+            dash = false;
+        } else if !dash && !out.is_empty() {
+            out.push('-');
+            dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+impl<'a, 'b> Renderer<'a, 'b> {
+    pub(crate) fn blocks(&mut self, lines: &[&str]) -> String {
+        self.blocks_inner(lines, false)
+    }
+
+    fn blocks_inner(&mut self, lines: &[&str], tight: bool) -> String {
+        let mut out = String::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let l = lines[i];
+            if l.trim().is_empty() {
+                i += 1;
+                continue;
+            }
+            if let Some((fc, n, indent, info)) = fence_open(l) {
+                let mut code: Vec<String> = Vec::new();
+                i += 1;
+                while i < lines.len() && !fence_close(lines[i], fc, n) {
+                    code.push(strip_indent(lines[i], indent));
+                    i += 1;
+                }
+                i += 1;
+                out.push_str(code_block(info.as_str(), code.join("\n").as_str(), self.o).as_str());
+                continue;
+            }
+            if indent_of(l) >= 4 {
+                let mut code: Vec<String> = Vec::new();
+                while i < lines.len() && (indent_of(lines[i]) >= 4 || lines[i].trim().is_empty()) {
+                    code.push(strip_indent(lines[i], 4));
+                    i += 1;
+                }
+                while !code.is_empty() && code[code.len() - 1].trim().is_empty() {
+                    code.pop();
+                }
+                out.push_str(code_block("", code.join("\n").as_str(), self.o).as_str());
+                continue;
+            }
+            if let Some((level, text)) = heading(l) {
+                out.push_str(self.heading(level, text.as_str()).as_str());
+                i += 1;
+                continue;
+            }
+            if is_hr(l) {
+                out.push_str("<hr>\n");
+                i += 1;
+                continue;
+            }
+            if l.trim_start().starts_with('>') {
+                let mut inner: Vec<String> = Vec::new();
+                while i < lines.len() && !lines[i].trim().is_empty() {
+                    let t = lines[i].trim_start();
+                    if t.starts_with('>') {
+                        let x = &t[1..];
+                        inner.push((if x.starts_with(' ') { &x[1..] } else { x }).to_string());
+                    } else if interrupts(lines[i]) {
+                        break;
+                    } else {
+                        inner.push(lines[i].to_string());
+                    }
+                    i += 1;
+                }
+                let v: Vec<&str> = inner
+                    .iter()
+                    .map(|s: &String| -> &str { s.as_str() })
+                    .collect();
+                out.push_str("<blockquote>\n");
+                out.push_str(self.blocks(v.as_slice()).as_str());
+                out.push_str("</blockquote>\n");
+                continue;
+            }
+            if list_marker(l).is_some() {
+                i = self.list(lines, i, &mut out);
+                continue;
+            }
+            if i + 1 < lines.len() && l.contains('|') {
+                if let Some(al) = table_delims(lines[i + 1]) {
+                    let head = split_row(l);
+                    if head.len() == al.len() {
+                        i = self.table(lines, i, al, &mut out);
+                        continue;
+                    }
+                }
+            }
+            // A paragraph (or a setext heading).
+            let mut para: Vec<&str> = Vec::new();
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                if !para.is_empty() && interrupts(lines[i]) {
+                    let t = lines[i].trim();
+                    // (--- under a paragraph is an h2.)
+                    if !(!t.is_empty()
+                        && t.bytes().all(|c: u8| -> bool { c == b'-' })
+                        && indent_of(lines[i]) <= 3)
+                    {
+                        break;
+                    }
+                }
+                if !para.is_empty() && indent_of(lines[i]) <= 3 {
+                    let t = lines[i].trim();
+                    if !t.is_empty()
+                        && (t.bytes().all(|c: u8| -> bool { c == b'=' })
+                            || t.bytes().all(|c: u8| -> bool { c == b'-' }))
+                    {
+                        let level = if t.starts_with('=') { 1 } else { 2 };
+                        out.push_str(self.heading(level, para.join("\n").trim()).as_str());
+                        para.clear();
+                        i += 1;
+                        break;
+                    }
+                }
+                para.push(lines[i].trim_start());
+                i += 1;
+            }
+            if !para.is_empty() {
+                let body = self.inlines(para.join("\n").trim_end());
+                if tight {
+                    out.push_str(body.as_str());
+                    out.push('\n');
+                } else {
+                    out.push_str("<p>");
+                    out.push_str(body.as_str());
+                    out.push_str("</p>\n");
+                }
+            }
+        }
+        out
+    }
+
+    fn heading(&mut self, level: usize, text: &str) -> String {
+        let h = level.saturating_add(self.o.shift).min(6);
+        let id = slug(text);
+        format!(
+            "<h{} id=\"{}\"><a class=\"anchor\" href=\"#{}\">§</a>{}</h{}>\n",
+            h,
+            id,
+            id,
+            self.inlines(text),
+            h
+        )
+    }
+
+    // A list from lines[i]; the index after it.
+    fn list(&mut self, lines: &[&str], start: usize, out: &mut String) -> usize {
+        let (ordered, marker, num, _) = list_marker(lines[start]).unwrap();
+        let mut items: Vec<Vec<String>> = Vec::new();
+        let mut loose = false;
+        let mut i = start;
+        let mut pending_blank = false;
+        loop {
+            if i >= lines.len() {
+                break;
+            }
+            let l = lines[i];
+            match list_marker(l) {
+                Some((o2, m2, _, col)) if o2 == ordered && m2 == marker && indent_of(l) < 4 => {
+                    if pending_blank && !items.is_empty() {
+                        loose = true;
+                    }
+                    pending_blank = false;
+                    // (The marker's line: what follows the marker.)
+                    let mut item: Vec<String> = Vec::new();
+                    let t = l.trim_start();
+                    let marker_bytes = if ordered {
+                        t.find(|ch: char| ch == '.' || ch == ')')
+                            .map_or(t.len(), |k| k + 1)
+                    } else {
+                        1.min(t.len())
+                    };
+                    let after_marker = &t[marker_bytes..];
+                    let pad = col.saturating_sub(indent_of(l) + marker_bytes);
+                    item.push(strip_indent(after_marker, pad));
+                    i += 1;
+                    // Its lines: indented to col, or lazy paragraph lines.
+                    loop {
+                        if i >= lines.len() {
+                            break;
+                        }
+                        let x = lines[i];
+                        if x.trim().is_empty() {
+                            // A blank: the item goes on if what follows is
+                            // indented enough.
+                            let mut j = i;
+                            while j < lines.len() && lines[j].trim().is_empty() {
+                                j += 1;
+                            }
+                            if j < lines.len() && indent_of(lines[j]) >= col {
+                                while i < j {
+                                    item.push(String::new());
+                                    i += 1;
+                                }
+                                loose = true;
+                                continue;
+                            }
+                            pending_blank = true;
+                            i = j;
+                            break;
+                        }
+                        if indent_of(x) >= col {
+                            item.push(strip_indent(x, col));
+                            i += 1;
+                            continue;
+                        }
+                        if list_marker(x).is_some() || interrupts(x) {
+                            break;
+                        }
+                        // (A lazy continuation of the item's paragraph.)
+                        item.push(x.trim_start().to_string());
+                        i += 1;
+                    }
+                    items.push(item);
+                }
+                _ => break,
+            }
+            if pending_blank {
+                // A blank line, then another item or the end of the list.
+                match if i < lines.len() {
+                    list_marker(lines[i])
+                } else {
+                    None
+                } {
+                    Some((o2, m2, _, _)) if o2 == ordered && m2 == marker => {}
+                    _ => break,
+                }
+            }
+        }
+        if ordered {
+            if num != 1 {
+                let _ = std::fmt::write(out, format_args!("<ol start=\"{}\">\n", num));
+            } else {
+                out.push_str("<ol>\n");
+            }
+        } else {
+            out.push_str("<ul>\n");
+        }
+        for item in items.iter() {
+            let v: Vec<&str> = item
+                .iter()
+                .map(|s: &String| -> &str { s.as_str() })
+                .collect();
+            let html = self.blocks_inner(v.as_slice(), !loose);
+            out.push_str("<li>");
+            out.push_str(html.trim_end());
+            out.push_str("</li>\n");
+        }
+        out.push_str(if ordered { "</ol>\n" } else { "</ul>\n" });
+        i
+    }
+
+    fn table(&mut self, lines: &[&str], start: usize, al: Vec<u8>, out: &mut String) -> usize {
+        out.push_str("<table>\n<thead><tr>");
+        for (k, c) in split_row(lines[start]).iter().enumerate() {
+            let _ = std::fmt::write(
+                out,
+                format_args!(
+                    "<th{}>{}</th>",
+                    align_style(al.as_slice(), k),
+                    self.inlines(c.as_str())
+                ),
+            );
+        }
+        out.push_str("</tr></thead>\n<tbody>\n");
+        let mut i = start + 2;
+        while i < lines.len() && !lines[i].trim().is_empty() && !interrupts(lines[i]) {
+            let cells = split_row(lines[i]);
+            out.push_str("<tr>");
+            for k in 0..al.len() {
+                let c = if k < cells.len() {
+                    cells[k].clone()
+                } else {
+                    String::new()
+                };
+                let _ = std::fmt::write(
+                    out,
+                    format_args!(
+                        "<td{}>{}</td>",
+                        align_style(al.as_slice(), k),
+                        self.inlines(c.as_str())
+                    ),
+                );
+            }
+            out.push_str("</tr>\n");
+            i += 1;
+        }
+        out.push_str("</tbody></table>\n");
+        i
+    }
+}

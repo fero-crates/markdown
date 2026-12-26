@@ -1,0 +1,112 @@
+use markdown::{CodeBlock, Hooks, Opts};
+
+struct DocHooks;
+
+impl Hooks for DocHooks {
+    fn link(&self, path: &str) -> Option<String> {
+        match path {
+            "Opts" => Some("/docs/struct.Opts.html".to_string()),
+            "Opts::to_html" => Some("/docs/struct.Opts.html#method.to_html".to_string()),
+            _ => None,
+        }
+    }
+
+    fn highlight(&self, lang: &str, code: &str) -> Option<String> {
+        if lang == "phtml" {
+            // Deliberately emit <p> inside custom highlight HTML to verify
+            // tight list rendering never strips nested <p> tags.
+            Some(format!("<p class=\"code\">{}</p>", code))
+        } else {
+            None
+        }
+    }
+}
+
+#[test]
+fn heading_shift_clamps_without_overflow() {
+    let h_max = Opts::new().heading_shift(usize::MAX).to_html("# Big\n");
+    assert_eq!(
+        h_max,
+        "<h6 id=\"big\"><a class=\"anchor\" href=\"#big\">§</a>Big</h6>\n"
+    );
+    let h_sub = Opts::new().heading_shift(4).to_html("### Sub\n");
+    assert_eq!(
+        h_sub,
+        "<h6 id=\"sub\"><a class=\"anchor\" href=\"#sub\">§</a>Sub</h6>\n"
+    );
+}
+
+#[test]
+fn tight_list_preserves_nested_blockquote_and_custom_html_p_tags() {
+    let md = "- item\n  > quoted line\n- second\n";
+    let html = Opts::new().to_html(md);
+    assert_eq!(
+        html,
+        "<ul>\n<li>item\n<blockquote>\n<p>quoted line</p>\n</blockquote></li>\n<li>second</li>\n</ul>\n"
+    );
+
+    let md_code = "- intro\n  ```phtml\n  hi\n  ```\n- next\n";
+    let html_code = Opts::new().hooks(&DocHooks).to_html(md_code);
+    assert!(html_code.contains("<pre class=\"lang-phtml\"><code><p class=\"code\">hi</p></code></pre>"));
+}
+
+#[test]
+fn tab_indented_list_interrupts_paragraph() {
+    let html1 = Opts::new().to_html("para\n-\ta\n");
+    assert_eq!(html1, "<p>para</p>\n<ul>\n<li>a</li>\n</ul>\n");
+
+    let html2 = Opts::new().to_html("para\n1.\ta\n");
+    assert_eq!(html2, "<p>para</p>\n<ol>\n<li>a</li>\n</ol>\n");
+
+    // Empty list item (even with trailing spaces or tab) must NOT interrupt
+    let html3 = Opts::new().to_html("para\n*   \n");
+    assert_eq!(html3, "<p>para\n*</p>\n");
+
+    let html3b = Opts::new().to_html("para\n*\t\n");
+    assert_eq!(html3b, "<p>para\n*</p>\n");
+
+    let html4 = Opts::new().to_html("para\n2. second\n");
+    assert_eq!(html4, "<p>para\n2. second</p>\n");
+}
+
+#[test]
+fn summary_and_intra_doc_links() {
+    let opts = Opts::new().hooks(&DocHooks);
+    let doc =
+        "# Heading\n\nUse [`Opts`] and [`Opts::to_html`] for rendering.\n\nSecond paragraph.\n";
+    assert_eq!(
+        opts.summary(doc),
+        "Use <a href=\"/docs/struct.Opts.html\"><code>Opts</code></a> and <a href=\"/docs/struct.Opts.html#method.to_html\"><code>Opts::to_html</code></a> for rendering."
+    );
+}
+
+#[test]
+fn code_block_extraction_fenced_and_indented() {
+    let src = "Intro\n\n```fero\nlet x = 1;\nlet y = 2;\n```\n\n    indented();\n";
+    let blocks = CodeBlock::extract(src);
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].info.as_str(), "fero");
+    assert_eq!(blocks[0].code.as_str(), "let x = 1;\nlet y = 2;");
+    assert_eq!(blocks[0].line, 3);
+    assert_eq!(blocks[1].info.as_str(), "");
+    assert_eq!(blocks[1].code.as_str(), "indented();");
+    assert_eq!(blocks[1].line, 7);
+}
+
+#[test]
+fn tables_and_raw_html_escaping() {
+    let src = "| Key | Value |\n|:---|---:|\n| `a|b` | <script> |\n";
+    let html = Opts::new().to_html(src);
+    assert!(html.contains("<th style=\"text-align:left\">Key</th>"));
+    assert!(html.contains("<th style=\"text-align:right\">Value</th>"));
+    assert!(html.contains("<code>a|b</code>"));
+    assert!(html.contains("&lt;script&gt;"));
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn syntax_feature_highlights_fenced_blocks() {
+    let html = Opts::new().to_html("```fero\nfn main() {}\n```\n");
+    assert!(html.contains("<pre class=\"fero\"><code>"));
+    assert!(html.contains("<span class=\"kw\">fn</span>"));
+}

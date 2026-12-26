@@ -1,8 +1,14 @@
 #![deny(missing_docs)]
 //! Markdown to HTML for documentation (CommonMark blocks and inlines,
-//! tables, strikethrough, intra-doc links, and multi-language syntax
+//! tables, strikethrough, intra-doc links, and optional multi-language syntax
 //! highlighting powered by `syntax`).
 //! Raw HTML is shown as text.
+//!
+//! # Features
+//!
+//! - `syntax` (enabled by default): enables built-in multi-language code block highlighting via the
+//!   `syntax` crate. Disable default features (`default-features = false`) for a zero-dependency
+//!   renderer with plain escaped code blocks (or custom highlighting via [`Hooks::highlight`]).
 //!
 //! # Examples
 //!
@@ -25,14 +31,17 @@
 //! assert!(html.contains("href=\"/docs/Widget.html\""));
 //! ```
 
-use std::{collections::HashMap, sync::OnceLock};
+mod blocks;
+mod highlight;
+mod inlines;
 
-use syntax::{HighlightKind, LineState, SyntaxSet, Token};
+use blocks::{Renderer, extract_code_blocks, take_refs};
 
 /// Optional customization hooks for Markdown rendering.
 ///
 /// Implement only the methods you need; defaults leave intra-doc links
-/// unresolved and use the built-in `syntax` highlighter for code blocks.
+/// unresolved and use the built-in `syntax` highlighter (when the `syntax`
+/// feature is enabled) for code blocks.
 pub trait Hooks {
     /// Resolves a bracketed intra-doc path (such as ``[`Vec`]`` or
     /// `[Vec::new]`) into a target URL. Returning `None` leaves the original
@@ -42,8 +51,31 @@ pub trait Hooks {
     }
 
     /// Highlights a fenced code block for `lang` into HTML markup.
-    /// Returning `None` falls back to the built-in `syntax` highlighter (or
-    /// HTML-escaped plain text for unknown languages).
+    /// Returning `None` falls back to the built-in `syntax` highlighter (when
+    /// enabled) or HTML-escaped plain text for unknown languages.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use markdown::{Hooks, Opts};
+    ///
+    /// struct UpperHighlighter;
+    ///
+    /// impl Hooks for UpperHighlighter {
+    ///     fn highlight(&self, lang: &str, code: &str) -> Option<String> {
+    ///         if lang == "shout" {
+    ///             Some(format!("<b>{}</b>", code.to_uppercase()))
+    ///         } else {
+    ///             None
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// let html = Opts::new()
+    ///     .hooks(&UpperHighlighter)
+    ///     .to_html("```shout\nhello\n```\n");
+    /// assert_eq!(html, "<pre class=\"lang-shout\"><code><b>HELLO</b></code></pre>\n");
+    /// ```
     fn highlight(&self, _lang: &str, _code: &str) -> Option<String> {
         None
     }
@@ -57,7 +89,7 @@ pub trait Hooks {
 #[derive(Clone, Copy)]
 pub struct Opts<'a> {
     hooks: Option<&'a dyn Hooks>,
-    shift: usize,
+    pub(crate) shift: usize,
 }
 
 impl<'a> Default for Opts<'a> {
@@ -68,7 +100,7 @@ impl<'a> Default for Opts<'a> {
 
 impl<'a> Opts<'a> {
     /// Creates default Markdown rendering options (no hooks, no heading shift,
-    /// built-in `syntax` code highlighting).
+    /// built-in `syntax` code highlighting when enabled).
     pub fn new() -> Opts<'a> {
         Opts {
             hooks: None,
@@ -91,6 +123,16 @@ impl<'a> Opts<'a> {
     }
 
     /// Renders Markdown `src` to HTML using these options.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use markdown::Opts;
+    ///
+    /// let html = Opts::new().to_html("Hello *world*!\n\n- one\n- two\n");
+    /// assert!(html.contains("<p>Hello <em>world</em>!</p>"));
+    /// assert!(html.contains("<ul>\n<li>one</li>\n<li>two</li>\n</ul>"));
+    /// ```
     pub fn to_html(&self, src: &str) -> String {
         let (lines, refs) = take_refs(src);
         let mut r = Renderer { o: self, refs };
@@ -102,6 +144,18 @@ impl<'a> Opts<'a> {
     }
 
     /// Renders the first paragraph of `src` as inline HTML (a summary line).
+    ///
+    /// Leading headings are skipped so that documentation starting with a
+    /// title still summarizes the opening prose paragraph.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use markdown::Opts;
+    ///
+    /// let doc = "# Title\n\nA *brief* summary.\n\nMore details later.\n";
+    /// assert_eq!(Opts::new().summary(doc), "A <em>brief</em> summary.");
+    /// ```
     pub fn summary(&self, src: &str) -> String {
         let (lines, refs) = take_refs(src);
         let mut para: Vec<&str> = Vec::new();
@@ -128,25 +182,27 @@ impl<'a> Opts<'a> {
         r.inlines(para.join("\n").as_str())
     }
 
-    fn resolve_link(&self, path: &str) -> Option<String> {
+    pub(crate) fn resolve_link(&self, path: &str) -> Option<String> {
         self.hooks.and_then(|h| h.link(path))
     }
 
-    fn custom_highlight(&self, lang: &str, code: &str) -> Option<String> {
+    pub(crate) fn custom_highlight(&self, lang: &str, code: &str) -> Option<String> {
         self.hooks.and_then(|h| h.highlight(lang, code))
     }
 }
 
 /// A code block extracted from Markdown source: its info string (language and
 /// attributes), its lines as written (including hidden lines), and the 0-based
-/// starting line number in the source.
+/// line number of its first line of code in the source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeBlock {
     /// The fence info string (language and attributes), or empty for indented blocks.
     pub info: String,
     /// The lines of the code block as written, including hidden lines.
     pub code: String,
-    /// The 0-based starting line number of the block in the documentation source.
+    /// The 0-based line number of the first line of code in the source
+    /// (the line immediately after the opening fence for fenced blocks, or
+    /// the first line for indented blocks).
     pub line: usize,
 }
 
@@ -167,58 +223,11 @@ impl CodeBlock {
     /// assert_eq!(blocks[0].line, 3);
     /// ```
     pub fn extract(src: &str) -> Vec<CodeBlock> {
-        let lines: Vec<&str> = src
-            .split('\n')
-            .map(|l| l.strip_suffix('\r').unwrap_or(l))
-            .collect();
-        let mut out: Vec<CodeBlock> = Vec::new();
-        let mut i = 0;
-        let mut in_para = false;
-        while i < lines.len() {
-            let l = lines[i];
-            if let Some((fc, n, indent, info)) = fence_open(l) {
-                let start = i;
-                let mut code: Vec<String> = Vec::new();
-                i += 1;
-                while i < lines.len() && !fence_close(lines[i], fc, n) {
-                    code.push(strip_indent(lines[i], indent));
-                    i += 1;
-                }
-                out.push(CodeBlock {
-                    info,
-                    code: code.join("\n"),
-                    line: start + 1,
-                });
-                i += 1;
-                in_para = false;
-                continue;
-            }
-            if !in_para && indent_of(l) >= 4 && !l.trim().is_empty() {
-                let start = i;
-                let mut code: Vec<String> = Vec::new();
-                while i < lines.len() && (indent_of(lines[i]) >= 4 || lines[i].trim().is_empty()) {
-                    code.push(strip_indent(lines[i], 4));
-                    i += 1;
-                }
-                while !code.is_empty() && code[code.len() - 1].trim().is_empty() {
-                    code.pop();
-                }
-                out.push(CodeBlock {
-                    info: String::new(),
-                    code: code.join("\n"),
-                    line: start,
-                });
-                in_para = false;
-                continue;
-            }
-            in_para = !l.trim().is_empty();
-            i += 1;
-        }
-        out
+        extract_code_blocks(src)
     }
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
         match c {
@@ -232,1224 +241,10 @@ fn escape(s: &str) -> String {
     out
 }
 
-// --- Blocks ------------------------------------------------------------------
-
-struct Renderer<'a, 'b> {
-    o: &'b Opts<'a>,
-    refs: HashMap<String, (String, String)>,
-}
-
-fn indent_of(l: &str) -> usize {
-    let mut n = 0;
-    for c in l.bytes() {
-        if c == b' ' {
-            n += 1;
-        } else if c == b'\t' {
-            n += 4 - n % 4;
-        } else {
-            break;
-        }
-    }
-    n
-}
-
-// l without up to n columns of leading spaces.
-fn strip_indent(l: &str, n: usize) -> String {
-    let b = l.as_bytes();
-    let mut i = 0;
-    let mut col = 0;
-    while i < b.len() && col < n {
-        if b[i] == b' ' {
-            col += 1;
-        } else if b[i] == b'\t' {
-            col += 4 - col % 4;
-        } else {
-            break;
-        }
-        i += 1;
-    }
-    l[i..].to_string()
-}
-
-// A fence's opening line: (its char, its length, its indent, the info).
-fn fence_open(l: &str) -> Option<(u8, usize, usize, String)> {
-    let ind = indent_of(l);
-    if ind > 3 {
-        return None;
-    }
-    let t = l.trim_start();
-    let b = t.as_bytes();
-    if b.len() < 3 || (b[0] != b'`' && b[0] != b'~') {
-        return None;
-    }
-    let c = b[0];
-    let mut n = 0;
-    while n < b.len() && b[n] == c {
-        n += 1;
-    }
-    if n < 3 {
-        return None;
-    }
-    let info = t[n..].trim().to_string();
-    if c == b'`' && info.contains('`') {
-        return None;
-    }
-    Some((c, n, ind, info))
-}
-
-fn fence_close(l: &str, c: u8, n: usize) -> bool {
-    if indent_of(l) > 3 {
-        return false;
-    }
-    let t = l.trim();
-    let b = t.as_bytes();
-    if b.len() < n {
-        return false;
-    }
-    for x in b.iter() {
-        if *x != c {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_hr(l: &str) -> bool {
-    if indent_of(l) > 3 {
-        return false;
-    }
-    let t = l.trim();
-    let b = t.as_bytes();
-    if b.len() < 3 {
-        return false;
-    }
-    let c = b[0];
-    if c != b'-' && c != b'*' && c != b'_' {
-        return false;
-    }
-    let mut n = 0;
-    for x in b.iter() {
-        if *x == c {
-            n += 1;
-        } else if *x != b' ' && *x != b'\t' {
-            return false;
-        }
-    }
-    n >= 3
-}
-
-// An ATX heading: (level, text).
-fn heading(l: &str) -> Option<(usize, String)> {
-    if indent_of(l) > 3 {
-        return None;
-    }
-    let t = l.trim();
-    let b = t.as_bytes();
-    let mut n = 0;
-    while n < b.len() && b[n] == b'#' {
-        n += 1;
-    }
-    if n == 0 || n > 6 {
-        return None;
-    }
-    if n < b.len() && b[n] != b' ' && b[n] != b'\t' {
-        return None;
-    }
-    let mut text = t[n..].trim().to_string();
-    // (Closing #s.)
-    let tb = text.as_bytes().to_vec();
-    let mut e = tb.len();
-    while e > 0 && tb[e - 1] == b'#' {
-        e -= 1;
-    }
-    if e < tb.len() && (e == 0 || tb[e - 1] == b' ') {
-        text = text[..e].trim().to_string();
-    }
-    Some((n, text))
-}
-
-// A list item's marker: (ordered, the marker char ('-' or '.'), the start
-// number, the content's column).
-fn list_marker(l: &str) -> Option<(bool, u8, usize, usize)> {
-    let ind = indent_of(l);
-    if ind > 3 {
-        return None;
-    }
-    let t = l.trim_start();
-    let b = t.as_bytes();
-    if b.is_empty() {
-        return None;
-    }
-    if b[0] == b'-' || b[0] == b'*' || b[0] == b'+' {
-        if b.len() == 1 {
-            return Some((false, b[0], 0, ind + 2));
-        }
-        if b[1] != b' ' && b[1] != b'\t' {
-            return None;
-        }
-        let sp = indent_of(&t[1..]);
-        let sp = if sp > 4 || t[1..].trim().is_empty() {
-            1
-        } else {
-            sp
-        };
-        return Some((false, b[0], 0, ind + 1 + sp));
-    }
-    let mut n = 0;
-    while n < b.len() && n < 9 && b[n] >= b'0' && b[n] <= b'9' {
-        n += 1;
-    }
-    if n == 0 || n >= b.len() || (b[n] != b'.' && b[n] != b')') {
-        return None;
-    }
-    let num = t[..n].parse::<usize>().unwrap_or(1);
-    if n + 1 == b.len() {
-        return Some((true, b[n], num, ind + n + 2));
-    }
-    if b[n + 1] != b' ' && b[n + 1] != b'\t' {
-        return None;
-    }
-    let sp = indent_of(&t[n + 1..]);
-    let sp = if sp > 4 || t[n + 1..].trim().is_empty() {
-        1
-    } else {
-        sp
-    };
-    Some((true, b[n], num, ind + n + 1 + sp))
-}
-
-// A table's delimiter row: the columns' alignments.
-fn table_delims(l: &str) -> Option<Vec<u8>> {
-    let t = l.trim();
-    if !t.contains('-') {
-        return None;
-    }
-    let cells = split_row(t);
-    let mut out: Vec<u8> = Vec::new();
-    for c in cells.iter() {
-        let c = c.trim();
-        let b = c.as_bytes();
-        if b.is_empty() {
-            return None;
-        }
-        let left = b[0] == b':';
-        let right = b[b.len() - 1] == b':';
-        let inner =
-            &c[if left { 1 } else { 0 }..c.len() - if right && c.len() > 1 { 1 } else { 0 }];
-        if inner.is_empty() {
-            return None;
-        }
-        for x in inner.bytes() {
-            if x != b'-' {
-                return None;
-            }
-        }
-        out.push(if left && right {
-            b'c'
-        } else if right {
-            b'r'
-        } else if left {
-            b'l'
-        } else {
-            0
-        });
-    }
-    Some(out)
-}
-
-// The style attribute of column k's cells (al: the columns' alignments).
-fn align_style(al: &[u8], k: usize) -> String {
-    if k >= al.len() {
-        return String::new();
-    }
-    match al[k] {
-        b'l' => " style=\"text-align:left\"".to_string(),
-        b'r' => " style=\"text-align:right\"".to_string(),
-        b'c' => " style=\"text-align:center\"".to_string(),
-        _ => String::new(),
-    }
-}
-
-// A table row's cells (the outer pipes dropped, \| kept as |).
-fn split_row(l: &str) -> Vec<String> {
-    let mut t = l.trim();
-    if t.starts_with('|') {
-        t = &t[1..];
-    }
-    if t.ends_with('|') && !t.ends_with("\\|") {
-        t = &t[..t.len() - 1];
-    }
-    let mut out: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let b = t.as_bytes();
-    let mut start = 0;
-    let mut i = 0;
-    let mut in_code = false;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] == b'|' {
-            cur.push_str(&t[start..i]);
-            cur.push('|');
-            i += 2;
-            start = i;
-            continue;
-        }
-        if b[i] == b'`' {
-            in_code = !in_code;
-        }
-        if b[i] == b'|' && !in_code {
-            cur.push_str(&t[start..i]);
-            out.push(cur.trim().to_string());
-            cur = String::new();
-            i += 1;
-            start = i;
-            continue;
-        }
-        i += 1;
-    }
-    cur.push_str(&t[start..]);
-    out.push(cur.trim().to_string());
-    out
-}
-
-// Whether line l starts a block that ends a paragraph.
-fn interrupts(l: &str) -> bool {
-    if fence_open(l).is_some() || heading(l).is_some() || is_hr(l) {
-        return true;
-    }
-    if indent_of(l) <= 3 && l.trim_start().starts_with('>') {
-        return true;
-    }
-    match list_marker(l) {
-        // (An ordered list interrupts a paragraph only from 1, and no list
-        // with an empty item.)
-        Some((ordered, _, num, col)) => l.len() > col && (!ordered || num == 1),
-        None => false,
-    }
-}
-
-// The lines of src without its link reference definitions, and those.
-fn take_refs(src: &str) -> (Vec<String>, HashMap<String, (String, String)>) {
-    let mut out: Vec<String> = Vec::new();
-    let mut refs: HashMap<String, (String, String)> = HashMap::new();
-    let mut fence: Option<(u8, usize)> = None;
-    let mut prev_blank = true;
-    for raw in src.split('\n') {
-        let l = raw.strip_suffix('\r').unwrap_or(raw);
-        match fence {
-            Some((c, n)) => {
-                if fence_close(l, c, n) {
-                    fence = None;
-                }
-                out.push(l.to_string());
-                continue;
-            }
-            None => {}
-        }
-        if let Some((c, n, _, _)) = fence_open(l) {
-            fence = Some((c, n));
-            out.push(l.to_string());
-            prev_blank = false;
-            continue;
-        }
-        if prev_blank && indent_of(l) <= 3 {
-            if let Some((label, url, title)) = ref_def(l.trim()) {
-                let key = label.to_lowercase();
-                if !refs.contains_key(&key) {
-                    refs.insert(key, (url, title));
-                }
-                continue;
-            }
-        }
-        prev_blank = l.trim().is_empty();
-        out.push(l.to_string());
-    }
-    (out, refs)
-}
-
-// [label]: url "title"
-fn ref_def(t: &str) -> Option<(String, String, String)> {
-    if !t.starts_with('[') {
-        return None;
-    }
-    let close = t.find("]:")?;
-    let label = t[1..close].trim().to_string();
-    if label.is_empty() {
-        return None;
-    }
-    let rest = t[close + 2..].trim();
-    if rest.is_empty() {
-        return None;
-    }
-    let (url, after) = rest
-        .find(' ')
-        .map_or((rest, ""), |k| (&rest[..k], rest[k..].trim()));
-    let url = url
-        .trim_start_matches('<')
-        .trim_end_matches('>')
-        .to_string();
-    let title = if after.len() >= 2
-        && ((after.starts_with('"') && after.ends_with('"'))
-            || (after.starts_with('\'') && after.ends_with('\'')))
-    {
-        after[1..after.len() - 1].to_string()
-    } else {
-        String::new()
-    };
-    Some((label, url, title))
-}
-
-impl<'a, 'b> Renderer<'a, 'b> {
-    fn blocks(&mut self, lines: &[&str]) -> String {
-        let mut out = String::new();
-        let mut i = 0;
-        while i < lines.len() {
-            let l = lines[i];
-            if l.trim().is_empty() {
-                i += 1;
-                continue;
-            }
-            if let Some((fc, n, indent, info)) = fence_open(l) {
-                let mut code: Vec<String> = Vec::new();
-                i += 1;
-                while i < lines.len() && !fence_close(lines[i], fc, n) {
-                    code.push(strip_indent(lines[i], indent));
-                    i += 1;
-                }
-                i += 1;
-                out.push_str(code_block(info.as_str(), code.join("\n").as_str(), self.o).as_str());
-                continue;
-            }
-            if indent_of(l) >= 4 {
-                let mut code: Vec<String> = Vec::new();
-                while i < lines.len() && (indent_of(lines[i]) >= 4 || lines[i].trim().is_empty()) {
-                    code.push(strip_indent(lines[i], 4));
-                    i += 1;
-                }
-                while !code.is_empty() && code[code.len() - 1].trim().is_empty() {
-                    code.pop();
-                }
-                out.push_str(code_block("", code.join("\n").as_str(), self.o).as_str());
-                continue;
-            }
-            if let Some((level, text)) = heading(l) {
-                out.push_str(self.heading(level, text.as_str()).as_str());
-                i += 1;
-                continue;
-            }
-            if is_hr(l) {
-                out.push_str("<hr>\n");
-                i += 1;
-                continue;
-            }
-            if l.trim_start().starts_with('>') {
-                let mut inner: Vec<String> = Vec::new();
-                while i < lines.len() && !lines[i].trim().is_empty() {
-                    let t = lines[i].trim_start();
-                    if t.starts_with('>') {
-                        let x = &t[1..];
-                        inner.push((if x.starts_with(' ') { &x[1..] } else { x }).to_string());
-                    } else if interrupts(lines[i]) {
-                        break;
-                    } else {
-                        inner.push(lines[i].to_string());
-                    }
-                    i += 1;
-                }
-                let v: Vec<&str> = inner
-                    .iter()
-                    .map(|s: &String| -> &str { s.as_str() })
-                    .collect();
-                out.push_str("<blockquote>\n");
-                out.push_str(self.blocks(v.as_slice()).as_str());
-                out.push_str("</blockquote>\n");
-                continue;
-            }
-            if list_marker(l).is_some() {
-                i = self.list(lines, i, &mut out);
-                continue;
-            }
-            if i + 1 < lines.len() && l.contains('|') {
-                if let Some(al) = table_delims(lines[i + 1]) {
-                    let head = split_row(l);
-                    if head.len() == al.len() {
-                        i = self.table(lines, i, al, &mut out);
-                        continue;
-                    }
-                }
-            }
-            // A paragraph (or a setext heading).
-            let mut para: Vec<&str> = Vec::new();
-            while i < lines.len() && !lines[i].trim().is_empty() {
-                if !para.is_empty() && interrupts(lines[i]) {
-                    let t = lines[i].trim();
-                    // (--- under a paragraph is an h2.)
-                    if !(!t.is_empty()
-                        && t.bytes().all(|c: u8| -> bool { c == b'-' })
-                        && indent_of(lines[i]) <= 3)
-                    {
-                        break;
-                    }
-                }
-                if !para.is_empty() && indent_of(lines[i]) <= 3 {
-                    let t = lines[i].trim();
-                    if !t.is_empty()
-                        && (t.bytes().all(|c: u8| -> bool { c == b'=' })
-                            || t.bytes().all(|c: u8| -> bool { c == b'-' }))
-                    {
-                        let level = if t.starts_with('=') { 1 } else { 2 };
-                        out.push_str(self.heading(level, para.join("\n").trim()).as_str());
-                        para.clear();
-                        i += 1;
-                        break;
-                    }
-                }
-                para.push(lines[i].trim_start());
-                i += 1;
-            }
-            if !para.is_empty() {
-                out.push_str("<p>");
-                out.push_str(self.inlines(para.join("\n").trim_end()).as_str());
-                out.push_str("</p>\n");
-            }
-        }
-        out
-    }
-
-    fn heading(&mut self, level: usize, text: &str) -> String {
-        let h = std::cmp::min(level + self.o.shift, 6);
-        let id = slug(text);
-        format!("<h{} id=\"{}\"><a class=\"anchor\" href=\"#{}\">§</a>{}</h{}>\n", h, id, id, self.inlines(text), h)
-    }
-
-    // A list from lines[i]; the index after it.
-    fn list(&mut self, lines: &[&str], start: usize, out: &mut String) -> usize {
-        let (ordered, marker, num, _) = list_marker(lines[start]).unwrap();
-        let mut items: Vec<Vec<String>> = Vec::new();
-        let mut loose = false;
-        let mut i = start;
-        let mut pending_blank = false;
-        loop {
-            if i >= lines.len() {
-                break;
-            }
-            let l = lines[i];
-            match list_marker(l) {
-                Some((o2, m2, _, col)) if o2 == ordered && m2 == marker && indent_of(l) < 4 => {
-                    if pending_blank && !items.is_empty() {
-                        loose = true;
-                    }
-                    pending_blank = false;
-                    // (The marker's line: what follows the marker.)
-                    let mut item: Vec<String> = Vec::new();
-                    let t = l.trim_start();
-                    let marker_bytes = if ordered {
-                        t.find(|ch: char| ch == '.' || ch == ')')
-                            .map_or(t.len(), |k| k + 1)
-                    } else {
-                        1.min(t.len())
-                    };
-                    let after_marker = &t[marker_bytes..];
-                    let pad = col.saturating_sub(indent_of(l) + marker_bytes);
-                    item.push(strip_indent(after_marker, pad));
-                    i += 1;
-                    // Its lines: indented to col, or lazy paragraph lines.
-                    loop {
-                        if i >= lines.len() {
-                            break;
-                        }
-                        let x = lines[i];
-                        if x.trim().is_empty() {
-                            // A blank: the item goes on if what follows is
-                            // indented enough.
-                            let mut j = i;
-                            while j < lines.len() && lines[j].trim().is_empty() {
-                                j += 1;
-                            }
-                            if j < lines.len() && indent_of(lines[j]) >= col {
-                                while i < j {
-                                    item.push(String::new());
-                                    i += 1;
-                                }
-                                loose = true;
-                                continue;
-                            }
-                            pending_blank = true;
-                            i = j;
-                            break;
-                        }
-                        if indent_of(x) >= col {
-                            item.push(strip_indent(x, col));
-                            i += 1;
-                            continue;
-                        }
-                        if list_marker(x).is_some() || interrupts(x) {
-                            break;
-                        }
-                        // (A lazy continuation of the item's paragraph.)
-                        item.push(x.trim_start().to_string());
-                        i += 1;
-                    }
-                    items.push(item);
-                }
-                _ => break,
-            }
-            if pending_blank {
-                // A blank line, then another item or the end of the list.
-                match if i < lines.len() {
-                    list_marker(lines[i])
-                } else {
-                    None
-                } {
-                    Some((o2, m2, _, _)) if o2 == ordered && m2 == marker => {}
-                    _ => break,
-                }
-            }
-        }
-        if ordered {
-            if num != 1 {
-                let _ = std::fmt::write(out, format_args!("<ol start=\"{}\">\n", num));
-            } else {
-                out.push_str("<ol>\n");
-            }
-        } else {
-            out.push_str("<ul>\n");
-        }
-        for item in items.iter() {
-            let v: Vec<&str> = item
-                .iter()
-                .map(|s: &String| -> &str { s.as_str() })
-                .collect();
-            let mut html = self.blocks(v.as_slice());
-            if !loose {
-                // A tight list: its paragraphs without <p>.
-                html = html.replace("<p>", "").replace("</p>\n", "\n");
-            }
-            out.push_str("<li>");
-            out.push_str(html.trim_end());
-            out.push_str("</li>\n");
-        }
-        out.push_str(if ordered { "</ol>\n" } else { "</ul>\n" });
-        i
-    }
-
-    fn table(&mut self, lines: &[&str], start: usize, al: Vec<u8>, out: &mut String) -> usize {
-        out.push_str("<table>\n<thead><tr>");
-        for (k, c) in split_row(lines[start]).iter().enumerate() {
-            let _ = std::fmt::write(
-                out,
-                format_args!(
-                    "<th{}>{}</th>",
-                    align_style(al.as_slice(), k),
-                    self.inlines(c.as_str())
-                ),
-            );
-        }
-        out.push_str("</tr></thead>\n<tbody>\n");
-        let mut i = start + 2;
-        while i < lines.len() && !lines[i].trim().is_empty() && !interrupts(lines[i]) {
-            let cells = split_row(lines[i]);
-            out.push_str("<tr>");
-            for k in 0..al.len() {
-                let c = if k < cells.len() {
-                    cells[k].clone()
-                } else {
-                    String::new()
-                };
-                let _ = std::fmt::write(
-                    out,
-                    format_args!(
-                        "<td{}>{}</td>",
-                        align_style(al.as_slice(), k),
-                        self.inlines(c.as_str())
-                    ),
-                );
-            }
-            out.push_str("</tr>\n");
-            i += 1;
-        }
-        out.push_str("</tbody></table>\n");
-        i
-    }
-
-    // --- Inlines -------------------------------------------------------------
-
-    fn inlines(&mut self, s: &str) -> String {
-        let b = s.as_bytes();
-        let mut out = String::with_capacity(s.len() + 16);
-        let mut i = 0;
-        let mut text_start = 0;
-        while i < b.len() {
-            let c = b[i];
-            if c == b'\\' && i + 1 < b.len() {
-                if b[i + 1] == b'\n' {
-                    out.push_str(escape(&s[text_start..i]).as_str());
-                    out.push_str("<br>\n");
-                    i += 2;
-                    text_start = i;
-                    continue;
-                }
-                if is_punct(b[i + 1]) {
-                    out.push_str(escape(&s[text_start..i]).as_str());
-                    out.push_str(escape(&s[i + 1..i + 2]).as_str());
-                    i += 2;
-                    text_start = i;
-                    continue;
-                }
-            }
-            if c == b'\n' {
-                // (Two spaces before the end of a line: a hard break.)
-                let seg = &s[text_start..i];
-                if seg.ends_with("  ") {
-                    out.push_str(escape(seg.trim_end()).as_str());
-                    out.push_str("<br>\n");
-                } else {
-                    out.push_str(escape(seg.trim_end_matches(' ')).as_str());
-                    out.push('\n');
-                }
-                i += 1;
-                text_start = i;
-                continue;
-            }
-            if c == b'`' {
-                let mut n = 0;
-                while i + n < b.len() && b[i + n] == b'`' {
-                    n += 1;
-                }
-                if let Some(end) = find_backticks(b, i + n, n) {
-                    out.push_str(escape(&s[text_start..i]).as_str());
-                    out.push_str("<code>");
-                    out.push_str(escape(code_span(&s[i + n..end]).as_str()).as_str());
-                    out.push_str("</code>");
-                    i = end + n;
-                    text_start = i;
-                    continue;
-                }
-                i += n;
-                continue;
-            }
-            if c == b'<' {
-                if let Some(end) = s[i..].find('>') {
-                    let inner = &s[i + 1..i + end];
-                    let is_url = (inner.starts_with("http://") || inner.starts_with("https://") || inner.starts_with("mailto:")) && !inner.contains(' ');
-                    let is_mail =
-                        !inner.contains(' ') && inner.contains('@') && !inner.contains(':');
-                    if is_url || is_mail {
-                        out.push_str(escape(&s[text_start..i]).as_str());
-                        let href = if is_mail {
-                            format!("mailto:{}", inner)
-                        } else {
-                            inner.to_string()
-                        };
-                        let _ = std::fmt::write(
-                            &mut out,
-                            format_args!("<a href=\"{}\">{}</a>", escape(href.as_str()), escape(inner)),
-                        );
-                        i = i + end + 1;
-                        text_start = i;
-                        continue;
-                    }
-                }
-            }
-            if c == b'[' || (c == b'!' && i + 1 < b.len() && b[i + 1] == b'[') {
-                let img = c == b'!';
-                let open = if img { i + 1 } else { i };
-                if let Some((html, next)) = self.link(s, open, img) {
-                    out.push_str(escape(&s[text_start..i]).as_str());
-                    out.push_str(html.as_str());
-                    i = next;
-                    text_start = i;
-                    continue;
-                }
-            }
-            if c == b'*' || c == b'_' || c == b'~' {
-                if let Some((html, next)) = self.emphasis(s, i) {
-                    out.push_str(escape(&s[text_start..i]).as_str());
-                    out.push_str(html.as_str());
-                    i = next;
-                    text_start = i;
-                    continue;
-                }
-                let mut n = 0;
-                while i + n < b.len() && b[i + n] == c {
-                    n += 1;
-                }
-                i += n;
-                continue;
-            }
-            i += 1;
-        }
-        out.push_str(escape(&s[text_start..]).as_str());
-        out
-    }
-
-    // A link or image whose [ is at s[open]: its HTML and the index after it.
-    fn link(&mut self, s: &str, open: usize, img: bool) -> Option<(String, usize)> {
-        let b = s.as_bytes();
-        // The matching ] (code spans and escapes skipped).
-        let mut depth = 0;
-        let mut j = open;
-        let mut close = 0;
-        while j < b.len() {
-            let c = b[j];
-            if c == b'\\' && j + 1 < b.len() && is_punct(b[j + 1]) {
-                j += 2;
-                continue;
-            }
-            if c == b'`' {
-                let mut n = 0;
-                while j + n < b.len() && b[j + n] == b'`' {
-                    n += 1;
-                }
-                match find_backticks(b, j + n, n) {
-                    Some(e) => {
-                        j = e + n;
-                        continue;
-                    }
-                    None => {
-                        j += n;
-                        continue;
-                    }
-                }
-            }
-            if c == b'[' {
-                depth += 1;
-            }
-            if c == b']' {
-                depth -= 1;
-                if depth == 0 {
-                    close = j;
-                    break;
-                }
-            }
-            j += 1;
-        }
-        if close == 0 {
-            return None;
-        }
-        let text = &s[open + 1..close];
-        let after = close + 1;
-        // [text](url "title")
-        if after < b.len() && b[after] == b'(' {
-            if let Some(end) = matching_paren(b, after) {
-                let inner = s[after + 1..end].trim();
-                let (url, title) = inner.find(" \"").map_or((inner, ""), |k| {
-                    (inner[..k].trim(), inner[k + 2..].trim_end_matches('"'))
-                });
-                let url = url.trim_start_matches('<').trim_end_matches('>');
-                // (A path as the URL: an intra-doc link; naming nothing,
-                // the text alone.)
-                let href = if is_doc_path(url) && !img {
-                    match self.o.resolve_link(url) {
-                        Some(u) => u,
-                        None => return Some((self.inlines(text), end + 1)),
-                    }
-                } else {
-                    url.to_string()
-                };
-                return Some((self.anchor(text, href.as_str(), title, img), end + 1));
-            }
-        }
-        // [text][label], [label][], [label]
-        let mut label = text.to_string();
-        let mut next = after;
-        if after < b.len() && b[after] == b'[' {
-            if let Some(e) = s[after..].find(']') {
-                let l2 = &s[after + 1..after + e];
-                if !l2.is_empty() {
-                    label = l2.to_string();
-                }
-                next = after + e + 1;
-            }
-        }
-        let found = self.refs.get(&label.to_lowercase()).cloned();
-        if let Some((url, title)) = found {
-            let href = if is_doc_path(url.as_str()) {
-                match self.o.resolve_link(url.as_str()) {
-                    Some(u) => u,
-                    None => url.clone(),
-                }
-            } else {
-                url
-            };
-            return Some((self.anchor(text, href.as_str(), title.as_str(), img), next));
-        }
-        if img {
-            return None;
-        }
-        // An intra-doc link: [`Name`], [Name], [`a::b`].
-        let target = label.trim_matches('`').trim().to_string();
-        if !is_doc_path(target.as_str()) {
-            return None;
-        }
-        self.o
-            .resolve_link(target.as_str())
-            .map(|u| (self.anchor(text, u.as_str(), "", false), next))
-    }
-
-    fn anchor(&mut self, text: &str, href: &str, title: &str, img: bool) -> String {
-        if img {
-            return format!("<img src=\"{}\" alt=\"{}\">", escape(href), escape(text));
-        }
-        let t = if !title.is_empty() {
-            format!(" title=\"{}\"", escape(title))
-        } else {
-            String::new()
-        };
-        format!("<a href=\"{}\"{}>{}</a>", escape(href), t, self.inlines(text))
-    }
-
-    // Emphasis, strong or strikethrough opening at s[i].
-    fn emphasis(&mut self, s: &str, i: usize) -> Option<(String, usize)> {
-        let b = s.as_bytes();
-        let c = b[i];
-        let mut n = 0;
-        while i + n < b.len() && b[i + n] == c {
-            n += 1;
-        }
-        if c == b'~' && n != 2 {
-            return None;
-        }
-        let n = if n > 3 { 3 } else { n };
-        let open_end = i + n;
-        // Left-flanking: not followed by whitespace; _ not inside a word.
-        if open_end >= b.len() || is_space(b[open_end]) {
-            return None;
-        }
-        if c == b'_' && i > 0 && is_alnum(b[i - 1]) {
-            return None;
-        }
-        // The closing run: the same n, right-flanking.
-        let mut j = open_end;
-        while j < b.len() {
-            if b[j] == b'`' {
-                let mut k = 0;
-                while j + k < b.len() && b[j + k] == b'`' {
-                    k += 1;
-                }
-                match find_backticks(b, j + k, k) {
-                    Some(e) => {
-                        j = e + k;
-                        continue;
-                    }
-                    None => {
-                        j += k;
-                        continue;
-                    }
-                }
-            }
-            if b[j] == b'\\' && j + 1 < b.len() && is_punct(b[j + 1]) {
-                j += 2;
-                continue;
-            }
-            if b[j] == c {
-                let mut m = 0;
-                while j + m < b.len() && b[j + m] == c {
-                    m += 1;
-                }
-                let ok = m >= n
-                    && !is_space(b[j - 1])
-                    && !(c == b'_' && j + m < b.len() && is_alnum(b[j + m]));
-                if ok {
-                    let inner = &s[open_end..j];
-                    let html = self.inlines(inner);
-                    let wrapped = if c == b'~' {
-                        format!("<del>{}</del>", html)
-                    } else if n == 1 {
-                        format!("<em>{}</em>", html)
-                    } else if n == 2 {
-                        format!("<strong>{}</strong>", html)
-                    } else {
-                        format!("<em><strong>{}</strong></em>", html)
-                    };
-                    return Some((wrapped, j + n));
-                }
-                j += m;
-                continue;
-            }
-            j += 1;
-        }
-        None
-    }
-}
-
-fn is_space(c: u8) -> bool {
-    c == b' ' || c == b'\n' || c == b'\t'
-}
-
-fn is_alnum(c: u8) -> bool {
-    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9')
-}
-
-fn is_punct(c: u8) -> bool {
-    (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
-}
-
-// The start of the next run of exactly n backticks from b[i].
-fn find_backticks(b: &[u8], from: usize, n: usize) -> Option<usize> {
-    let mut i = from;
-    while i < b.len() {
-        if b[i] == b'`' {
-            let mut m = 0;
-            while i + m < b.len() && b[i + m] == b'`' {
-                m += 1;
-            }
-            if m == n {
-                return Some(i);
-            }
-            i += m;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-// A code span's text: line ends as spaces, one space stripped from both
-// ends when both have one.
-fn code_span(s: &str) -> String {
-    let t = s.replace("\n", " ");
-    if t.len() >= 2 && t.starts_with(' ') && t.ends_with(' ') && !t.trim().is_empty() {
-        return t[1..t.len() - 1].to_string();
-    }
-    t
-}
-
-fn matching_paren(b: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0;
-    let mut i = open;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() && is_punct(b[i + 1]) {
-            i += 2;
-            continue;
-        }
-        if b[i] == b'(' {
-            depth += 1;
-        }
-        if b[i] == b')' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-        if b[i] == b'\n' && depth > 0 && i + 1 < b.len() && b[i + 1] == b'\n' {
-            return None;
-        }
-        i += 1;
-    }
-    None
-}
-
-// Whether s looks like a path an intra-doc link names (Name, a::B,
-// Self::new, Vec::<T>::new, fn@name), not a URL.
-fn is_doc_path(s: &str) -> bool {
-    // (path#fragment: a part of the page.)
-    let s = match s.find('#') {
-        Some(k) if k > 0 && !s[k + 1..].contains(' ') => &s[..k],
-        _ => s,
-    };
-    if s.is_empty() || s.contains('/') || s.contains(' ') || s.contains('.') && !s.contains("::") {
-        return false;
-    }
-    let t = s.find('@').map_or(s, |k| &s[k + 1..]);
-    let t = t.trim_end_matches("()").trim_end_matches('!');
-    if t.is_empty() {
-        return false;
-    }
-    for c in t.bytes() {
-        if !(is_alnum(c) || c == b'_' || c == b':' || c == b'<' || c == b'>' || c == b',') {
-            return false;
-        }
-    }
-    let first = t.as_bytes()[0];
-    first == b':'
-        || first == b'_'
-        || (first >= b'a' && first <= b'z')
-        || (first >= b'A' && first <= b'Z')
-}
-
-// An id for a heading's text.
-fn slug(s: &str) -> String {
-    let mut out = String::new();
-    let mut dash = false;
-    for c in s.to_lowercase().chars() {
-        if c.is_alphanumeric() || c == '_' {
-            out.push(c);
-            dash = false;
-        } else if !dash && !out.is_empty() {
-            out.push('-');
-            dash = true;
-        }
-    }
-    out.trim_end_matches('-').to_string()
-}
-
-// --- Code --------------------------------------------------------------------
-
-// The info string's language and whether the block is fero code.
-fn is_fero(info: &str) -> bool {
-    let lang = info
-        .split(|c: char| -> bool { c == ',' || c == ' ' })
-        .next()
-        .unwrap_or("")
-        .trim();
-    lang == ""
-        || lang == "fero"
-        || lang == "rust"
-        || lang == "ignore"
-        || lang == "no_run"
-        || lang == "should_panic"
-        || lang == "compile_fail"
-        || lang == "edition2021"
-        || lang.starts_with("ignore-")
-}
-
-fn first_info_token(info: &str) -> &str {
-    info.split(|c: char| -> bool { c == ',' || c == ' ' })
-        .next()
-        .unwrap_or("")
-        .trim()
-}
-
-fn code_block(info: &str, code: &str, opts: &Opts<'_>) -> String {
-    if is_fero(info) {
-        // (Lines starting with "# " are compiled in doctests, not shown.)
-        let mut shown: Vec<&str> = Vec::new();
-        for l in code.split('\n') {
-            let t = l.trim_start();
-            if t == "#" || t.starts_with("# ") {
-                continue;
-            }
-            shown.push(if t.starts_with("##") {
-                &l[l.find('#').unwrap() + 1..]
-            } else {
-                l
-            });
-        }
-        let body_src = shown.join("\n");
-        let lang = first_info_token(info);
-        let hl_lang = if lang == "rust" { "rust" } else { "fero" };
-        let html = opts
-            .custom_highlight(hl_lang, body_src.as_str())
-            .or_else(|| highlight_lang(hl_lang, body_src.as_str()))
-            .unwrap_or_else(|| escape(body_src.as_str()));
-        let mut cls = "fero".to_string();
-        if info.contains("ignore") {
-            cls.push_str(" ignore");
-        }
-        if info.contains("should_panic") {
-            cls.push_str(" should-panic");
-        }
-        if info.contains("compile_fail") {
-            cls.push_str(" compile-fail");
-        }
-        return format!("<pre class=\"{}\"><code>{}</code></pre>\n", cls, html);
-    }
-
-    let lang = first_info_token(info);
-    if !lang.is_empty() && lang != "text" && lang != "plain" && lang != "txt" {
-        if let Some(html) = opts
-            .custom_highlight(lang, code)
-            .or_else(|| highlight_lang(lang, code))
-        {
-            return format!(
-                "<pre class=\"lang-{}\"><code>{}</code></pre>\n",
-                escape(lang),
-                html
-            );
-        }
-    }
-    format!("<pre><code>{}</code></pre>\n", escape(code))
-}
-
-static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
-
-fn syntax_set() -> &'static SyntaxSet {
-    SYNTAX_SET.get_or_init(SyntaxSet::builtin)
-}
-
-fn highlight_class(kind: HighlightKind) -> Option<&'static str> {
-    match kind {
-        HighlightKind::Plain
-        | HighlightKind::Variable
-        | HighlightKind::Parameter
-        | HighlightKind::Operator
-        | HighlightKind::Punctuation
-        | HighlightKind::Bracket => None,
-        HighlightKind::Comment => Some("comment"),
-        HighlightKind::DocComment => Some("doccomment"),
-        HighlightKind::String | HighlightKind::Code => Some("string"),
-        HighlightKind::Escape => Some("escape"),
-        HighlightKind::Number => Some("number"),
-        HighlightKind::Keyword => Some("kw"),
-        HighlightKind::KeywordControl => Some("kw-2"),
-        HighlightKind::Type => Some("type"),
-        HighlightKind::Function | HighlightKind::Method => Some("fn"),
-        HighlightKind::Property => Some("prop"),
-        HighlightKind::Constant => Some("constant"),
-        HighlightKind::Macro => Some("macro"),
-        HighlightKind::Attribute => Some("attr"),
-        HighlightKind::Tag => Some("tag"),
-        HighlightKind::Label => Some("lifetime"),
-        HighlightKind::Namespace => Some("mod"),
-        HighlightKind::Heading => Some("heading"),
-        HighlightKind::Emphasis => Some("emphasis"),
-        HighlightKind::Strong => Some("strong"),
-        HighlightKind::Link => Some("link"),
-        HighlightKind::DiffAdd => Some("diff-add"),
-        HighlightKind::DiffDelete => Some("diff-del"),
-    }
-}
-
-fn render_tokens_html(line: &str, tokens: &[Token], out: &mut String) {
-    let mut pos = 0usize;
-    for tok in tokens.iter() {
-        let start = tok.start.min(line.len());
-        let end = tok.end.min(line.len());
-        if start > pos {
-            out.push_str(escape(&line[pos..start]).as_str());
-        }
-        if end > start {
-            let slice = &line[start..end];
-            match highlight_class(tok.kind) {
-                Some(cls) => {
-                    let _ = std::fmt::write(
-                        out,
-                        format_args!("<span class=\"{}\">{}</span>", cls, escape(slice)),
-                    );
-                }
-                None => out.push_str(escape(slice).as_str()),
-            }
-            pos = end;
-        }
-    }
-    if pos < line.len() {
-        out.push_str(escape(&line[pos..]).as_str());
-    }
-}
-
-fn highlight_lang(lang: &str, code: &str) -> Option<String> {
-    let set = syntax_set();
-    let grammar = set
-        .find_by_name(lang)
-        .or_else(|| set.find_by_extension(lang))?;
-    let hl = set.highlighter(grammar);
-    let mut out = String::with_capacity(code.len() * 2);
-    let mut state = LineState::root();
-    for (idx, raw_line) in code.split('\n').enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let (tokens, next) = hl.highlight_line(&state, line);
-        render_tokens_html(line, tokens.as_slice(), &mut out);
-        state = next;
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::highlight::is_fero;
 
     struct TestHooks;
 
@@ -1495,7 +290,28 @@ mod tests {
         assert_eq!(md("3) x\n4) y"), "<ol start=\"3\">\n<li>x</li>\n<li>y</li>\n</ol>\n".to_string());
         assert_eq!(md("| a | b |\n|:--|--:|\n| 1 | `|` |"), "<table>\n<thead><tr><th style=\"text-align:left\">a</th><th style=\"text-align:right\">b</th></tr></thead>\n<tbody>\n<tr><td style=\"text-align:left\">1</td><td style=\"text-align:right\"><code>|</code></td></tr>\n</tbody></table>\n".to_string());
         // (# lines are hidden in fero code.)
-        assert_eq!(md("```\n# use x;\nlet a = 1;\n```"), "<pre class=\"fero\"><code><span class=\"kw\">let</span> a = <span class=\"number\">1</span>;</code></pre>\n".to_string());
+        if has_syntax() {
+            assert_eq!(
+                md("```\n# use x;\nlet a = 1;\n```"),
+                "<pre class=\"fero\"><code><span class=\"kw\">let</span> a = <span class=\"number\">1</span>;</code></pre>\n"
+                    .to_string()
+            );
+        } else {
+            assert_eq!(
+                md("```\n# use x;\nlet a = 1;\n```"),
+                "<pre class=\"fero\"><code>let a = 1;</code></pre>\n".to_string()
+            );
+        }
+    }
+
+    #[cfg(feature = "syntax")]
+    fn has_syntax() -> bool {
+        true
+    }
+
+    #[cfg(not(feature = "syntax"))]
+    fn has_syntax() -> bool {
+        false
     }
 
     #[test]
@@ -1530,6 +346,7 @@ mod tests {
         assert_eq!(bs[0].line, 3);
         assert_eq!(bs[1].info.as_str(), "text");
         assert_eq!(bs[2].code.as_str(), "indented();");
+        assert_eq!(bs[2].line, 10);
         assert!(is_fero("")
                 && is_fero("no_run")
                 && is_fero("rust,should_panic")
@@ -1543,7 +360,12 @@ mod tests {
         let crlf = "# Title\r\n\r\n```toml\r\na = \"1\"\r\n```\r\n";
         let html = Opts::new().to_html(crlf);
         assert!(html.contains("<h1 id=\"title\">"));
-        assert!(html.contains("<pre class=\"lang-toml\"><code>"));
+        let expected_pre = if has_syntax() {
+            "<pre class=\"lang-toml\"><code>"
+        } else {
+            "<pre><code>"
+        };
+        assert!(html.contains(expected_pre));
         assert!(!html.contains('\r'));
         let bs = CodeBlock::extract(crlf);
         assert_eq!(bs.len(), 1);
@@ -1565,8 +387,11 @@ mod tests {
         assert!(ref_html.contains("href=\"https://example.com\""));
     }
 
+    #[cfg(feature = "syntax")]
     #[test]
-    fn highlighting() {
+    fn highlighting_builtin() {
+        use crate::highlight::highlight_lang;
+
         let h = highlight_lang(
             "fero",
             "fn f(s: &str) -> u8 { // c\n    'a' as u8 + r#\"x\"#.len() }",
@@ -1588,7 +413,10 @@ mod tests {
         let toml_html = md("```toml\n[dependencies]\nsyntax = \"0.2\"\n```");
         assert!(toml_html.contains("<pre class=\"lang-toml\"><code>"));
         assert!(toml_html.contains("<span class=\"string\">&quot;0.2&quot;</span>"));
+    }
 
+    #[test]
+    fn highlighting_custom_hooks() {
         // Custom highlighter via zero-allocation Hooks trait
         let custom_html = Opts::new()
             .hooks(&CustomHighlighter)

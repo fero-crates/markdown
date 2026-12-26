@@ -1,0 +1,67 @@
+//! Example: rendering API documentation with shifted headings, custom
+//! intra-doc link resolution and code highlighting hooks, and extracting
+//! code blocks for doctesting.
+
+use markdown::{CodeBlock, Hooks, Opts};
+
+struct SiteHooks;
+
+impl Hooks for SiteHooks {
+    fn link(&self, path: &str) -> Option<String> {
+        Some(format!("/api/{}.html", path.replace("::", "/")))
+    }
+
+    fn highlight(&self, lang: &str, code: &str) -> Option<String> {
+        if lang == "shell" {
+            let mut out = String::new();
+            for (i, line) in code.split('\n').enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                out.push_str("<span class=\"prompt\">$ </span>");
+                out.push_str(line);
+            }
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
+fn main() {
+    let doc = r#"# Getting Started
+
+Use [`markdown::Opts`] to render documentation pages and extract examples.
+
+## Quick Run
+
+```shell
+fero test
+```
+
+```fero
+use markdown::Opts;
+
+let html = Opts::new().to_html("Hello **Fero**!");
+assert!(html.contains("<strong>Fero</strong>"));
+```
+"#;
+
+    let opts = Opts::new().heading_shift(1).hooks(&SiteHooks);
+
+    println!("=== Summary ===");
+    println!("{}", opts.summary(doc));
+
+    println!("\n=== Rendered HTML ===");
+    println!("{}", opts.to_html(doc));
+
+    println!("=== Extracted Code Blocks ===");
+    for block in CodeBlock::extract(doc) {
+        println!(
+            "line {}: [{}] ({} bytes)",
+            block.line,
+            block.info,
+            block.code.len()
+        );
+    }
+}
